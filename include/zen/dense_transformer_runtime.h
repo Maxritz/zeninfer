@@ -70,6 +70,15 @@ public:
                        std::vector<float>* tail_logits = nullptr,
                        std::vector<std::vector<float>>* nem_conv = nullptr,
                        std::vector<std::vector<float>>* nem_state = nullptr) const;
+    // Prompt prefill as chained forward_batch calls small enough to keep the GPU
+    // attention path; `who` only labels the chunk trace (nullptr -> "model").
+    bool prefill_chunked(const std::vector<std::uint32_t>& prompt,
+                         std::vector<std::vector<float>>& kc,
+                         std::vector<std::vector<float>>& vc,
+                         std::vector<float>& logits,
+                         const char* who = nullptr,
+                         std::vector<std::vector<float>>* nem_conv = nullptr,
+                         std::vector<std::vector<float>>* nem_state = nullptr) const;
     bool forward(std::uint32_t token, std::uint32_t pos,
                  std::vector<std::vector<float>>& kc,
                  std::vector<std::vector<float>>& vc,

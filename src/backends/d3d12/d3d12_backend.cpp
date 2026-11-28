@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winver.h>  // VS_FIXEDFILEINFO for staged_agility_version()
 
 #include <intrin.h>
 
@@ -288,6 +289,11 @@ struct State {
     std::mutex mutex;
     bool ready{};
     bool failed{};
+    // HRESULT of the last D3D12CreateDevice attempt, and whether the one-shot
+    // initialization warning has been printed: a failed backend must say so once,
+    // loudly, instead of quietly running the whole model on the CPU.
+    long device_hr{};
+    bool failure_reported{};
     AdapterInfo adapter{};
     Stats stats{};
 
@@ -1496,6 +1502,88 @@ ComPtr<ID3D12PipelineState> build_pso(State& s, const void* code, std::size_t si
 
 bool reserve_scratch(State& s, std::size_t x_bytes, std::size_t y_bytes);
 
+// Agility runtime version staged next to this executable, taken from D3D12Core.dll's
+// fixed file version (1.722.0.x -> 722), or 0 when the file or its version resource is
+// missing. The D3D12 loader pairs that DLL with the D3D12SDKVersion this executable
+// exports and refuses to create a device when they disagree; without this check the
+// symptom is a device that never opens, which reads as "the GPU is slow".
+unsigned staged_agility_version() {
+    wchar_t exe[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (!len || len >= MAX_PATH) return 0;
+    std::wstring path(exe, exe + len);
+    const std::size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return 0;
+    path.resize(slash + 1);
+    path += L"D3D12Core.dll";
+    DWORD ignored = 0;
+    const DWORD bytes = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+    if (!bytes) return 0;
+    std::vector<unsigned char> buffer(bytes);
+    if (!GetFileVersionInfoW(path.c_str(), 0, bytes, buffer.data())) return 0;
+    VS_FIXEDFILEINFO* fixed = nullptr;
+    UINT fixed_size = 0;
+    if (!VerQueryValueW(buffer.data(), L"\\", reinterpret_cast<void**>(&fixed), &fixed_size) ||
+        !fixed || fixed_size < sizeof(VS_FIXEDFILEINFO)) {
+        return 0;
+    }
+    // dwFileVersionMS is (major << 16) | minor: 1.722.0.x yields 722.
+    return LOWORD(fixed->dwFileVersionMS);
+}
+
+// Printed once, without the trace flag: a backend that failed to initialize makes every
+// prefill and decode step run on the CPU path, which is an order of magnitude slower but
+// otherwise indistinguishable in the output. Measured on an RX 9070 XT, Llama-3.2-1B
+// Q8_0: 4,915 prefill tok/s on the device against 105 tok/s on the CPU path.
+void report_init_failure(const State& s) {
+    const unsigned exported = agility_version();
+    const unsigned staged = staged_agility_version();
+    std::fprintf(stderr,
+                 "[d3d12] ================= D3D12 BACKEND UNAVAILABLE =================\n"
+                 "[d3d12] Running EVERY prefill and decode step on the CPU path (measured\n"
+                 "[d3d12] 4,915 -> 105 prefill tok/s on Llama-3.2-1B Q8_0, RX 9070 XT).\n"
+                 "[d3d12] Any timing below is a CPU number, not GPU performance.\n");
+    if (s.device_hr) {
+        // The two failures a build or deployment mistake produces, named so the log
+        // does not need a HRESULT lookup: 0x887E0003 is D3D12_ERROR_INVALID_REDIST (a
+        // runtime that is present but not the version the export asks for), 0x887A002D
+        // is DXGI_ERROR_SDK_COMPONENT_MISSING (no Agility runtime found at all).
+        const char* why = static_cast<unsigned long>(s.device_hr) == 0x887E0003ul
+                              ? " (D3D12_ERROR_INVALID_REDIST)"
+                          : static_cast<unsigned long>(s.device_hr) == 0x887A002Dul
+                              ? " (DXGI_ERROR_SDK_COMPONENT_MISSING)"
+                              : "";
+        std::fprintf(stderr, "[d3d12] D3D12CreateDevice failed: hr=0x%08lx%s\n",
+                     static_cast<unsigned long>(s.device_hr), why);
+    } else {
+        std::fprintf(stderr, "[d3d12] Initialization failed before a device was created.\n");
+    }
+    std::fprintf(stderr, "[d3d12] This executable exports D3D12SDKVersion=%u (Agility 1.%u).\n",
+                 exported, exported);
+    if (!staged) {
+        std::fprintf(stderr,
+                     "[d3d12] No readable D3D12Core.dll beside the executable: the Agility\n"
+                     "[d3d12] runtime has to be staged in the executable's directory.\n");
+    } else if (staged == exported) {
+        std::fprintf(stderr,
+                     "[d3d12] D3D12Core.dll beside it is 1.%u: versions match, so this is\n"
+                     "[d3d12] not a mismatch (check the adapter and the DEBUG layer).\n",
+                     staged);
+    } else {
+        std::fprintf(stderr,
+                     "[d3d12] D3D12Core.dll beside it is 1.%u -- MISMATCH: the loader\n"
+                     "[d3d12] rejects a runtime whose version differs from the export.\n"
+                     "[d3d12] Rebuild with -DZEN_D3D12_AGILITY_DIR pointing at the 1.%u\n"
+                     "[d3d12] runtime so its D3D12Core.dll is copied next to the binary.\n",
+                     staged, exported);
+    }
+    std::fprintf(stderr,
+                 "[d3d12] ZEN_D3D12_TRACE=1 for the full log; ZEN_BACKEND=cpu to accept\n"
+                 "[d3d12] the CPU path without this warning.\n"
+                 "[d3d12] ================================================================\n");
+    std::fflush(stderr);
+}
+
 bool init_locked(State& s) {
     if (s.ready) {
         return true;
@@ -1508,8 +1596,14 @@ bool init_locked(State& s) {
     const char* trace_env = std::getenv("ZEN_D3D12_TRACE");
     s.trace = trace_env && trace_env[0] == '1';
 
+    // Every way out of this function that leaves the device unusable lands here, so the
+    // warning cannot be skipped by a caller that never checks the return value.
     auto fail = [&s] {
         s.failed = true;
+        if (!s.failure_reported) {
+            s.failure_reported = true;
+            report_init_failure(s);
+        }
         return false;
     };
 
@@ -1532,12 +1626,17 @@ bool init_locked(State& s) {
             }
         }
     }
-    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&s.device)))) {
+    HRESULT device_hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&s.device));
+    if (FAILED(device_hr)) {
         // The shipped device-open used 12_1 only. On some machines the first
         // attempt fails even though a real adapter is present; fall back to 12_0
         // so the backend can come up on the installed adapter instead of skipping.
         std::fprintf(stderr, "[d3d12] init: D3D12CreateDevice(12_1) failed, trying 12_0\n");
-        if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&s.device)))) {
+        device_hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&s.device));
+        // Kept for the failure report: an Agility mismatch surfaces here as
+        // DXGI_ERROR_SDK_COMPONENT_MISSING and is worth naming, not just logging.
+        s.device_hr = static_cast<long>(device_hr);
+        if (FAILED(device_hr)) {
         return fail();
     }
     }

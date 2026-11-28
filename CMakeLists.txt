@@ -200,7 +200,9 @@ if(ZEN_BUILD_D3D12)
                         "GPU upload heaps will report unsupported")
       endif()
       target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)
-      target_link_libraries(zen_core PUBLIC d3d12 dxgi)
+      # Version: read D3D12Core.dll's file version to explain an Agility SDK mismatch
+      # when the device fails to open (d3d12_backend.cpp report_init_failure).
+      target_link_libraries(zen_core PUBLIC d3d12 dxgi Version)
       message(STATUS "Direct3D 12.1 backend enabled (dxc: ${ZEN_DXC_EXECUTABLE})")
 
       add_executable(zen_d3d12_probe tools/d3d12_probe.cpp)

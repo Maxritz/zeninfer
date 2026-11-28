@@ -9,10 +9,12 @@
 ### 2. Permanent Failure Latch in `device_attention_available()`
 - **Problem**: Static `disabled` flag permanently disables GPU attention after first failure
 - **Fix**: Remove static latch, allow retries
+- **Status**: Done. No static latch exists; `device_attention_available()` re-checks its conditions on every call.
 
 ### 3. CPU Fallback Doesn't Execute
 - **Problem**: FlashAttention returns false but CPU attention code is in else block - never executes
 - **Fix**: Move CPU attention code to execute when flash fails
+- **Status**: Done. CPU attention already runs when the flash path returns false (`d3d12_backend.cpp` ~3095–3150).
 
 ### 4. FlashAttention Shader Correctness
 - **Problem**: Accumulator arrays not per-query-token, online softmax incorrect
@@ -21,6 +23,7 @@
 ### 5. Shared-Memory Bounds Insufficient
 - **Problem**: C++ allows `kv_heads * head_dim <= 2048`, shader needs `<= 512`
 - **Fix**: Update validation to `kv_heads * head_dim <= 512`
+- **Status**: Not applicable. No `kv_heads * head_dim` check exists in C++; the limits are per-dimension (`head_dim > 128`, `kv_heads > 16`, `heads > 64`), and the shader tiles are fixed-size.
 
 ### 6. Wave Size Not Constrained
 - **Problem**: Shader reductions assume 32 lanes, wave64 breaks them

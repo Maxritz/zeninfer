@@ -297,6 +297,12 @@ bool device_attention_available(std::uint32_t layers,std::size_t needed,std::uin
 }
 #endif
 
+// Both GPU prefill paths reject tokens > 2048 (flash_attention_prefill's and
+// attn_prefill_front_locked's matching check), so one forward_batch over a longer prompt
+// runs ALL of its attention on the CPU. prefill_chunked() walks the prompt in chunks this
+// size, chained through start_pos, so long prompts keep the GPU path.
+constexpr std::size_t kPrefillChunkTokens = 2048;
+
 void rope(float* x,std::uint32_t heads,std::uint32_t head_dim,std::uint32_t rotary_dim,
           std::uint32_t pos,float base,const std::string& scaling_type,float scaling_factor,std::uint32_t original_context,float low_freq_factor,float high_freq_factor,float yarn_beta_fast,float yarn_beta_slow,
           bool adjacent_pairs){
@@ -2299,6 +2305,13 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
         std::vector<std::vector<float>>* nem_conv,std::vector<std::vector<float>>* nem_state)const{
     const std::size_t T=tokens.size(),E=config_.embedding,H=config_.heads,KH=config_.kv_heads,D=config_.head_dim,F=config_.ffn;
     if(!T||start_pos>config_.context||T>config_.context-start_pos||tail_count==0||tail_count>T)return false;
+#if defined(ZEN_HAS_D3D12)
+    // A call starts a new residual chain. The device keeps the previous call's rows and
+    // its host pointer, and the merged front reuses them whenever the token count
+    // matches -- which equal-sized prefill chunks and same-length prompts do -- so layer 0
+    // would normalise another chunk's (or another request's) last-layer output.
+    zen::d3d12::prefill_residual_invalidate();
+#endif
     
     // Initialize D3D12 backend if available
     #if defined(ZEN_HAS_D3D12)
@@ -4649,6 +4662,36 @@ bool DenseTransformerRuntime::warm(std::string* error)const{
 #endif
     return true;
 }
+
+// Prefill `prompt` in chunks that keep the GPU attention path, writing kc/vc for the
+// positions [0, prompt.size()) and the last chunk's logits. The chunks are chained
+// through start_pos, so rope, masks and the KV writes address exactly the positions one
+// full pass would, and only the last chunk's logits are sampled.
+//
+// A trailing chunk under 16 tokens would also drop off the fused attention front and the
+// fused FFN (both need T>=16) onto the per-op path, which measured 479 ms for 2060 tokens
+// as 2048+12 against 436 ms as 1030+1030. When the remainder would land there, the prompt
+// is spread over the same number of smaller chunks instead; it stays within the limit
+// because the count is the ceiling of tokens/2048.
+bool DenseTransformerRuntime::prefill_chunked(const std::vector<std::uint32_t>& prompt,
+        std::vector<std::vector<float>>& kc,std::vector<std::vector<float>>& vc,
+        std::vector<float>& logits,const char* who,
+        std::vector<std::vector<float>>* nem_conv,std::vector<std::vector<float>>* nem_state)const{
+    if(prompt.empty())return false;
+    constexpr std::size_t kMinFusedTokens=16;
+    const std::size_t chunks=(prompt.size()+kPrefillChunkTokens-1)/kPrefillChunkTokens;
+    const std::size_t step=(chunks>1&&prompt.size()-(chunks-1)*kPrefillChunkTokens<kMinFusedTokens)
+        ?(prompt.size()+chunks-1)/chunks:kPrefillChunkTokens;
+    for(std::size_t off=0;off<prompt.size();off+=step){
+        const std::size_t n=std::min(step,prompt.size()-off);
+        if(const char* trace=std::getenv("ZEN_D3D12_TRACE");trace&&trace[0]=='1')
+            std::printf("[d3d12] prefill chunk start_pos=%zu tokens=%zu prompt=%zu (%s)\n",off,n,prompt.size(),who?who:"model");
+        const std::vector<std::uint32_t> chunk(prompt.begin()+off,prompt.begin()+off+n);
+        if(!forward_batch(chunk,kc,vc,logits,static_cast<std::uint32_t>(off),1,nullptr,nem_conv,nem_state))return false;
+    }
+    return true;
+}
+
 bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,std::uint32_t max_new,
         Generation& result,std::string* error,
         const std::function<void(const std::vector<std::uint32_t>&)>& on_tokens,
@@ -4762,7 +4805,7 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
         for(std::size_t i=0;i<prompt.size();++i){if(cancelled&&cancelled->load(std::memory_order_relaxed))return fail("Generation cancelled");if(prompt[i]>=config_.vocab)return fail("Prompt token ID is outside vocabulary");zen::diag::breadcrumb(401,static_cast<std::int64_t>(i),prompt[i]);}
         {zen::diag::Scope scope("transformer.prefill.batch",zen::diag::Phase::compute);
          if(q35){if(!forward_q35_batch(prompt,kc_local,vc_local,convc,ssmc,logits))return fail("Batched prefill forward pass failed");}
-         else if(!forward_batch(prompt,kc_local,vc_local,logits,0,1,nullptr,nem?&nem_conv:nullptr,nem?&nem_state:nullptr))return fail("Batched prefill forward pass failed");}
+         else if(!prefill_chunked(prompt,kc_local,vc_local,logits,nullptr,nem?&nem_conv:nullptr,nem?&nem_state:nullptr))return fail("Batched prefill forward pass failed");}
         if(kv_bytes<=policy.cache_budget_bytes){auto saved=std::make_shared<PrefixCache>();saved->tokens=prompt;saved->key=kc_local;saved->value=vc_local;saved->logits=logits;if(q35){saved->conv=convc;saved->ssm=ssmc;}if(nem){saved->conv=nem_conv;saved->ssm=nem_state;}std::lock_guard<std::mutex> lock(prefix_cache_mutex_);prefix_cache_=std::move(saved);}
     }else zen::diag::breadcrumb(403,static_cast<std::int64_t>(prompt.size()),1);
     auto t1=clock::now();result.cache_hit=cache_hit;
@@ -4848,7 +4891,10 @@ bool DenseTransformerRuntime::generate_speculative(const std::vector<std::uint32
     std::vector<std::vector<float>> draft_kc(draft.config_.layers,std::vector<float>(draft_kvsize)),draft_vc(draft.config_.layers,std::vector<float>(draft_kvsize));
     std::vector<float> target_logits,draft_logits;
     using clock=std::chrono::steady_clock;const auto prefill_start=clock::now();
-    if(!forward_batch(prompt,target_kc,target_vc,target_logits)||!draft.forward_batch(prompt,draft_kc,draft_vc,draft_logits))return fail("Target or draft prompt prefill failed");
+    // Each runtime gets every chunk before the next one starts, so a target/draft
+    // cache-shape switch still costs one reconfiguration per pass.
+    if(!prefill_chunked(prompt,target_kc,target_vc,target_logits,"target")||
+       !draft.prefill_chunked(prompt,draft_kc,draft_vc,draft_logits,"draft"))return fail("Target or draft prompt prefill failed");
     result={};result.last_logits=target_logits;result.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-prefill_start).count();
     std::vector<std::uint32_t> context=prompt;const auto decode_start=clock::now();std::mt19937_64 rng(options.seed?options.seed:std::random_device{}());
     auto stop_hit=[&](){if(options.stop.empty())return false;std::string text;if(!tokenizer_.decode(result.token_ids,text,true))return false;for(const auto& stop:options.stop)if(!stop.empty()&&text.find(stop)!=std::string::npos){result.stopped_on_stop=true;return true;}return false;};
