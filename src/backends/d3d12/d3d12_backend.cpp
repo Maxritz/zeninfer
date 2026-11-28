@@ -66,6 +66,14 @@
 #include "flash_attention_tile_cso.h"
 #include "flash_attention_keys_cso.h"
 
+// Query tokens per workgroup of shaders/flash_attention_tile.hlsl, taken from the same
+// header the shader includes, so the dispatch grid and the kernel's block size cannot
+// drift apart (which would silently cover the wrong number of tokens).
+#include "../../../shaders/flash_attention_common.h"
+namespace {
+constexpr std::uint32_t kFlashTokensPerWorkgroup = ZEN_FLASH_TOKENS_PER_WORKGROUP;
+}
+
 #include "zen/compute_pool.h"
 #include "zen/resource_governor.h"
 #include "flash_attention_cso.h"
@@ -3558,8 +3566,9 @@ bool ensure_flash_scratch(State& s, std::size_t q_bytes, std::size_t out_bytes) 
 //             tree stays inside 32-lane blocks, so it does not care whether the device
 //             runs 32- or 64-lane waves. Requires head_dim exactly 128 (32 float4 lanes
 //             per row) and one workgroup per GQA group, i.e. heads / kv_heads == 4.
-//   Tokens8 - shaders/flash_attention_tile.hlsl: 8 query tokens per wave with the
-//             dimensions across the lanes. The general tiled fallback.
+//   Tokens8 - shaders/flash_attention_tile.hlsl: kFlashTokensPerWorkgroup query
+//             tokens per wave with the dimensions across the lanes. The general
+//             tiled fallback; the count comes from shaders/flash_attention_common.h.
 //   Legacy  - shaders/flash_attention.hlsl: one wave per (token, head).
 enum class FlashKernel { Legacy, Tokens8, Keys32 };
 
@@ -3635,7 +3644,8 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
     // qk-norm and rope dispatches around it.
     std::memcpy(s.params_cpu, &cb, sizeof(cb));
 
-    // Prefill attention kernel: keys-across-lanes, 8 tokens per wave, or legacy.
+    // Prefill attention kernel: keys-across-lanes, the tiled kernel's block of query
+    // tokens (kFlashTokensPerWorkgroup), or legacy.
     const FlashKernel fk = flash_kernel_pick(s, heads, kv_heads, head_dim);
     if (s.trace) {
         std::printf("[d3d12] flash_attention: kernel=%s layer=%zu tokens=%zu\n",
@@ -3658,9 +3668,11 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
         // One workgroup per GQA group (4 query heads sharing a KV head) per token.
         s.list->Dispatch(static_cast<uint32_t>(heads / 4), static_cast<uint32_t>(tokens), 1);
     } else {
-        // 8 query tokens per workgroup for the tiled kernel, one for the legacy one.
+        // The tiled kernel covers kFlashTokensPerWorkgroup query tokens per
+        // workgroup (the same constant its shader compiled in), the legacy one
+        // covers a single token per workgroup either way.
         const uint32_t q_blocks = (fk == FlashKernel::Tokens8)
-                                      ? static_cast<uint32_t>((tokens + 7) / 8)
+                                      ? static_cast<uint32_t>((tokens + kFlashTokensPerWorkgroup - 1) / kFlashTokensPerWorkgroup)
                                       : static_cast<uint32_t>(tokens);
         s.list->Dispatch(static_cast<uint32_t>(heads), q_blocks, 1);
     }

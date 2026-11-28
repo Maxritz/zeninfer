@@ -120,6 +120,7 @@ if(ZEN_BUILD_D3D12)
           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
                   "${cso}" "${header}" ${symbol}
           DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/flash_attention_common.h"
                   "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
           COMMENT "Compiling D3D12 shader ${shader} (${shader_model})"
           VERBATIM)

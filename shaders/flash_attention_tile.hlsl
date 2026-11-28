@@ -51,7 +51,9 @@
 // requires head_dim <= 128 (FTD * 64), kv_heads <= heads and heads % kv_heads
 // == 0.
 
-#define FTOK     8      // query tokens per workgroup
+#include "flash_attention_common.h"
+
+#define FTOK     ZEN_FLASH_TOKENS_PER_WORKGROUP  // query tokens per workgroup
 #define FTD      4      // dimensions per lane (4 * 32 >= 128, covers wave32)
 #define FNEG     (-3.402823466e+38f)
 
