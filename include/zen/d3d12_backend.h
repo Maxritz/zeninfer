@@ -37,10 +37,11 @@ struct Stats {
     std::uint64_t upload_bytes{};
     std::uint64_t weight_bytes{};
     std::uint64_t residency_band_reports{};  // traced budget-growth lines, used by reload checks
-    // Standalone DirectStorage diagnostic only; never part of upload_us.
-    std::uint64_t dstorage_measure_bytes{};
-    std::uint64_t dstorage_measure_us{};
-    std::uint64_t dstorage_measure_failures{};
+    // Standalone full-file host-buffer read comparison; not part of upload_us.
+    std::uint64_t dstorage_compare_bytes{};
+    std::uint64_t mmap_read_us{};
+    std::uint64_t dstorage_host_read_us{};
+    std::uint64_t dstorage_compare_failures{};
     std::uint64_t queue_us{};   // CPU time inside ExecuteCommandLists (driver acceptance)
     std::uint64_t wait_us{};    // fence wait only, GPU retire latency
     // GPU time measured by timestamp queries and tiled per layer (the twelve stage
@@ -136,10 +137,11 @@ bool gemm_q8_0_timed(const std::uint8_t* weights, const float* input, float* out
 // different tensor gets the previous bytes back unless it releases first.
 void release_q8_0_weights(const std::uint8_t* weights) noexcept;
 
-// Opt-in (ZEN_DSTORAGE=1) standalone whole-file read to a GPU_UPLOAD buffer. Not used by
-// weight loading; its throughput is not comparable with upload_ms. Returns false if the
-// package, device/ReBAR support, or a complete measurement is unavailable.
-bool measure_dstorage_file(const wchar_t* path, std::uint64_t file_bytes) noexcept;
+// Opt-in diagnostic (ZEN_DSTORAGE=1): compare full-file mmap+host-buffer reads against
+// DirectStorage file-to-host-buffer reads, each filling the same reusable destination.
+// Setup and validation are excluded; three alternating passes are summed. This is not the
+// model loader and is not part of upload_us. Failed reads report no partial bytes/times.
+bool measure_dstorage_host_file(const wchar_t* path, std::uint64_t file_bytes) noexcept;
 // Q4_K GPU GEMM (experimental, basic, no tiling). Falls back to CPU on failure.
 bool gemm_q4k(const std::uint8_t* weights, const float* input, float* output,
               std::size_t tokens, std::size_t rows, std::size_t columns) noexcept;

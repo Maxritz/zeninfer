@@ -45,19 +45,20 @@ int main(int argc,char**argv){
     if(const char* ds=std::getenv("ZEN_DSTORAGE");ds&&ds[0]=='1'){
         std::error_code ec;
         const auto bytes=std::filesystem::file_size(argv[1],ec);
-        const bool ok=!ec&&bytes>0&&zen::d3d12::measure_dstorage_file(
+        const bool ok=!ec&&bytes>0&&zen::d3d12::measure_dstorage_host_file(
             std::filesystem::path(argv[1]).wstring().c_str(),bytes);
         const auto& ds_stats=zen::d3d12::stats();
-        const double gb_s=ds_stats.dstorage_measure_us
-            ? (static_cast<double>(ds_stats.dstorage_measure_bytes)/1e9) /
-                  (static_cast<double>(ds_stats.dstorage_measure_us)/1e6)
-            : 0.0;
-        std::cout<<"dstorage_measure: standalone file-to-GPU_UPLOAD only; not weight upload, "
-                    "not comparable to upload_ms; ok="<<(ok?1:0)
-                 <<" MB="<<(ds_stats.dstorage_measure_bytes>>20)
-                 <<" ms="<<(ds_stats.dstorage_measure_us/1000)
-                 <<" GB_s="<<gb_s
-                 <<" failures="<<ds_stats.dstorage_measure_failures<<"\n";
+        const double gb=static_cast<double>(ds_stats.dstorage_compare_bytes)/1e9;
+        const double mmap_ms=static_cast<double>(ds_stats.mmap_read_us)/1000.0;
+        const double ds_ms=static_cast<double>(ds_stats.dstorage_host_read_us)/1000.0;
+        std::cout<<"file_read_compare: full-file host-buffer reads, 3 alternating passes, "
+                    "setup excluded; not weight upload; ok="<<(ok?1:0)
+                 <<" MB_per_pass="<<(ds_stats.dstorage_compare_bytes/3>>20)
+                 <<" mmap_ms="<<(mmap_ms/3.0)
+                 <<" mmap_GB_s="<<(mmap_ms>0?gb/(mmap_ms/1000.0):0.0)
+                 <<" dstorage_host_ms="<<(ds_ms/3.0)
+                 <<" dstorage_host_GB_s="<<(ds_ms>0?gb/(ds_ms/1000.0):0.0)
+                 <<" failures="<<ds_stats.dstorage_compare_failures<<"\n";
     }
 #endif
     zen::runtime::Generation out;std::string generated_text;

@@ -51,17 +51,32 @@ that 921 ms is residency setup, not prefill — runs 2+ show `upload_ms=0`
 GPU tokens are greedy-identical to CPU on these runs (e.g. Qwen3-4B:
 `198,75902,198,67512,198,698,785,914` on both backends).
 
-## DirectStorage standalone file-read diagnostic
+## DirectStorage vs mmap file read (`ZEN_DSTORAGE=1`)
 
-An earlier standalone file-to-`GPU_UPLOAD` measurement recorded **4.94–5.04 GB/s**.
-A repeat with the current isolated diagnostic on Llama-3.2-1B Q8_0 (1259 MiB) read
-all bytes in 361–363 ms (**3.63–3.65 GB/s**, two runs, `ZEN_DSTORAGE=1`). These are
-raw file-to-upload-buffer transfer samples; they are not weight-load timings.
+The comparable question for wiring DirectStorage is the one the loader actually asks:
+get the file's bytes into host memory, where the mmap/repack path starts. Both legs of
+this diagnostic therefore fill the *same* reusable 64 MiB host buffer, 16 MiB at a time,
+over the complete file; mapping, DirectStorage queue/file setup, allocation and the
+checksum that proves both paths saw identical bytes are all outside the timings. Three
+passes alternate order to cancel warm-up bias.
 
-The diagnostic is **not wired into weight upload**: weights still use the existing
-mapped-file/repack path. Its throughput is **not comparable to `upload_ms`**, which also
-covers repacking, D3D12 staging transfers and residency setup. The numbers are kept
-separate deliberately; they do not establish a weight-upload improvement.
+On Llama-3.2-1B-Instruct Q8_0 (1259 MiB), four runs:
+
+| Path | Rate |
+|---|---|
+| mmap → host buffer (`memcpy`) | **12.62–12.72 GB/s** (103.8–104.6 ms) |
+| DirectStorage → host buffer | **4.72–4.74 GB/s** (278.5–280.1 ms) |
+
+DirectStorage was **~2.7x slower** than the warm-cache mmap copy into the same
+destination, so it is not worth wiring into the loader on this evidence: its GPU-side
+advantage needs a GPU destination, and the loader's staging copy starts from host memory
+that the mapping already fills faster.
+
+An earlier file→`GPU_UPLOAD` variant measured 4.94–5.04 GB/s, and a repeat 3.63–3.65 GB/s.
+Those fill a ReBAR upload heap and are **not** comparable to `upload_ms`, which also covers
+repacking, D3D12 staging transfers and residency setup; they are not weight-load timings.
+`file_read_compare` likewise excludes model loading, and the diagnostic is not wired into
+weight upload, which still uses the mapped-file/repack path.
 
 ## Defaults that produce these numbers
 
