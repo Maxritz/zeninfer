@@ -1069,12 +1069,13 @@ std::uint64_t residency_budget(State& s) {
 }
 
 // Reports the model's share of the budget once per tenth crossed, starting at the first
-// tenth: a print per weight tensor would be ~110 lines per load for Q8_0 Llama-3.2-1B,
-// coarser bands than a tenth say nothing about a model that occupies 11% of the budget,
-// and the init line already carries the heap, the DXGI budget and the usage, so repeating
-// them on every band only makes the line long. An eviction resets the band, which bounds
-// a thrashing load at ten lines per cycle rather than one per tensor.
+// tenth. Only under ZEN_D3D12_TRACE=1: the init line is the one unconditional summary,
+// and this is growth detail that would otherwise appear in every test run and server
+// start. A print per weight tensor would be ~110 lines per load for Q8_0
+// Llama-3.2-1B; tenths keep it to a handful. An eviction or a release resets the band,
+// which bounds a thrashing load at ten lines per cycle rather than one per tensor.
 void note_residency(State& s) {
+    if (!s.trace) return;
     const std::uint64_t budget = residency_budget(s);
     if (!budget) return;
     const int band = static_cast<int>((s.weight_bytes * 10) / budget);
@@ -2453,7 +2454,7 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
             }
             s.weights.clear();
             s.weight_bytes = 0;
-            s.budget_band = -1;  // log the regrowth after an eviction
+            s.budget_band = 0;  // log the regrowth after an eviction
         }
         if (quant_bytes + scale_bytes > budget) {
             return false;
@@ -2605,7 +2606,7 @@ WeightEntry* lookup_kquant_weights(State& s, const std::uint8_t* weights,
         if (s.weight_bytes > budget - bytes) {
             s.weights.clear();
             s.weight_bytes = 0;
-            s.budget_band = -1;  // log the regrowth after an eviction
+            s.budget_band = 0;  // log the regrowth after an eviction
         }
     }
     WeightEntry entry;
@@ -4232,6 +4233,7 @@ void shutdown() noexcept {
     std::vector<State::KvResidentSpan>().swap(s.kv_resident);
     s.weights.clear();
     s.weight_bytes = 0;
+    s.budget_band = 0;  // a reload after shutdown logs its residency again
     s.ybuf.Reset();
     s.yread.Reset();
     s.stage.Reset();
@@ -6364,6 +6366,9 @@ void release_q8_0_weights(const std::uint8_t* weights) noexcept {
         s.weight_bytes-=it->second.quants->GetDesc().Width;
         s.weights.erase(it);
         s.stats.weight_bytes=s.weight_bytes;
+        // Reloading a model releases the old one first, so a fresh load must report its
+        // growth again instead of staying silent at the band the previous model reached.
+        if (s.weights.empty()) s.budget_band = 0;
     }
 }
 
@@ -6381,6 +6386,9 @@ void release_kquant_weights(const std::uint8_t* weights) noexcept {
         s.weight_bytes-=it->second.quants->GetDesc().Width;
         s.weights.erase(it);
         s.stats.weight_bytes=s.weight_bytes;
+        // Reloading a model releases the old one first, so a fresh load must report its
+        // growth again instead of staying silent at the band the previous model reached.
+        if (s.weights.empty()) s.budget_band = 0;
     }
 }
 
