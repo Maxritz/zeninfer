@@ -30,7 +30,11 @@
 #include <vector>
 static int failures=0;
 static bool int8_route_seen=false;
-static std::size_t int8_model_passes=0,int8_fallback_passes=0;
+// Every compared element lands in exactly one of these buckets, so the population a
+// sweep covers is constant for a given shape list and only the split can move. Counting
+// just the model bucket made the total look like a correctness score that shrank when a
+// build served more shapes from an exact kernel - both builds passed, the number moved.
+static std::size_t int8_exact_passes=0,int8_model_passes=0;
 #define CHECK(x) do{if(!(x)){std::cerr<<"FAIL line "<<__LINE__<<": " #x "\n";++failures;}}while(0)
 // ---- Quant-GEMM tolerance when the device kernel is the one running ----------------
 // Under a selected D3D12 backend, quant::gemm returns from d3d12::gemm_q8_0 for Q8_0
@@ -41,13 +45,11 @@ static std::size_t int8_model_passes=0,int8_fallback_passes=0;
 // what it is designed to do.
 //
 // The gate is therefore the kernel's own arithmetic rather than a bound on how far it
-// may stray. int8_activation_value() reproduces what the shader should return for one
-// output element (quantise each 32-value block with amax/127 and round, dot the int8
-// weights in double) and the device output has to match it. A worst-case bound cannot
-// do this job: it was 250 where the result was 228, so a dropped 32-value block or a
-// doubled scale - each worth about one block's contribution, ~0.9 here - would land
-// far inside it and pass. int8_activation_tol() survives only as the fallback for an
-// element whose model comparison misses.
+// may stray. int8_activation_value() reproduces the shader's output for one element
+// (quantise each 32-value block with amax/127 and round, then dot the int8 weights in
+// double). Both Q8_0 sweeps use columns divisible by 32, and row_bytes rejects other
+// widths, so the old partial-block magnitude-bound fallback was unreachable. It was also
+// too loose to catch a dropped block or doubled scale; require the model match instead.
 double int8_activation_value(const std::vector<float>& ref,const float* x,
                              std::size_t cols,std::size_t r,std::size_t t){
     // Every step below is float, in the shader's order: amax over the block, inv =
@@ -71,21 +73,9 @@ double int8_activation_value(const std::vector<float>& ref,const float* x,
     }
     return sum;
 }
-// Worst case for one element: half an activation step (amax/254, round-to-nearest)
-// times that block's sum|w|. Fallback only - never the primary gate.
-double int8_activation_tol(const std::vector<float>& ref,const float* x,
-                           std::size_t cols,std::size_t r,std::size_t t){
-    double tol=0.0;
-    for(std::size_t b=0;b<cols;b+=32){
-        const std::size_t end=std::min(cols,b+32);
-        double amax=0.0,wabs=0.0;
-        for(std::size_t c=b;c<end;++c){
-            amax=std::max(amax,std::fabs(double(x[t*cols+c])));
-            wabs+=std::fabs(double(ref[r*cols+c]));
-        }
-        tol+=(amax/254.0)*wabs;
-    }
-    return tol;
+bool int8_activation_matches(double got,double expected) noexcept {
+    const double tol=1.0e-3*std::max(1.0,std::abs(expected));
+    return std::abs(got-expected)<=tol;
 }
 // True only when the Q8_0 GEMM really takes an int8 device path. enabled() reports the
 // opt-in flag alone and stays true when the device never opened, so the adapter has to
@@ -445,16 +435,12 @@ int main(){
                     double expect=0;for(std::size_t c=0;c<cols;++c)expect+=double(ref[r*cols+c])*xin[t*cols+c];
                     const float got=out[t*rows+r];
                     bool ok=std::abs(got-static_cast<float>(expect))<=1.0e-3*std::max(1.0,std::abs(expect));
-                    if(!ok&&i8){
+                    if(ok)++int8_exact_passes;
+                    else if(i8){
                         // Match what the int8 kernel should return, not a bound on it.
                         const double model=int8_activation_value(ref,xin.data(),cols,r,t);
-                        ok=std::abs(double(got)-model)<=1.0e-3*std::max(1.0,std::abs(model));
+                        ok=int8_activation_matches(double(got),model);
                         if(ok)++int8_model_passes;
-                        // The bound may only stand in where the model does not apply: a row whose
-                        // length is not a whole number of 32-value blocks. Anywhere else a model
-                        // mismatch is a defect, and the bound (250 against a result of 228) would
-                        // swallow exactly the dropped block the model exists to catch.
-                        else if(cols%32!=0&&std::abs(double(got)-expect)<=int8_activation_tol(ref,xin.data(),cols,r,t)){ok=true;++int8_fallback_passes;}
                     }
                     CHECK(ok);
                 }
@@ -545,8 +531,7 @@ int main(){
                     // worst-element check passes it. Order per element is unchanged: the exact
                     // reference first (the CPU path, or a device call that declined this shape,
                     // must match it outright), then the int8-activation model when the kernel
-                    // really is the int8 one, then the worst-case bound only where the model does
-                    // not describe the shape (cols % 32 != 0).
+                    // really is the int8 one.
                     std::size_t reported=0;
                     for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
                         const double got=double(out[t*rows+r]);
@@ -562,16 +547,15 @@ int main(){
                         // scale it was measured against) and stays far below one dropped 32-value
                         // block, which moves such an element by two orders of magnitude more.
                         const double exact_tol=1.5e-3*std::max(1.0,std::abs(ex))+2.0e-5*scale[t*rows+r];
-                        if(err<=exact_tol)continue;   // an exact kernel served it
+                        if(err<=exact_tol){++int8_exact_passes;continue;}   // an exact kernel served it
                         if(!i8){
                             // Only the first few failures print: a real defect would otherwise
                             // bury the log in one line per element.
                             if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" exacterr="<<err<<" tol="<<exact_tol<<" scale="<<scale[t*rows+r]<<" at(t="<<t<<",r="<<r<<")\n";
                             ++failures;continue;
                         }
+                        if(int8_activation_matches(got,model[t*rows+r])){++int8_model_passes;continue;}
                         const double model_tol=1.0e-3*std::max(1.0,std::abs(model[t*rows+r]));
-                        if(std::abs(got-model[t*rows+r])<=model_tol){++int8_model_passes;continue;}
-                        if(cols%32!=0&&std::abs(got-ex)<=int8_activation_tol(ref,xin.data(),cols,r,t)){++int8_fallback_passes;continue;}
                         if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" modelerr="<<std::abs(got-model[t*rows+r])<<" model_tol="<<model_tol<<" exacterr="<<std::abs(got-ex)<<" at(t="<<t<<",r="<<r<<")\n";
                         ++failures;
                     }
@@ -991,9 +975,15 @@ int main(){
         for(std::size_t i=17;i<32;++i)CHECK(out[i]==0.0f);
     }
 
-    if(int8_route_seen)std::cout<<"note: the Q8_0 quant sweeps compared device output against the int8-activation reference "
-        "("<<int8_model_passes<<" elements agreed, "<<int8_fallback_passes<<" needed the worst-case bound fallback); "
-        "ZEN_BACKEND=cpu keeps the exact CPU-kernel bound\n";
+    if(int8_route_seen){
+        const std::size_t compared=int8_exact_passes+int8_model_passes;
+        std::cout<<"note: the Q8_0 quant sweeps compared "<<compared<<" elements; "
+            <<int8_exact_passes<<" matched the exact double reference, "
+            <<int8_model_passes<<" matched the int8-activation model.\n"
+            "      The population is fixed by the sweep's shape list; only the exact/model split "
+            "moves when a build serves a shape from a different kernel.\n"
+            "      ZEN_BACKEND=cpu keeps the exact CPU-kernel bound and has no model split.\n";
+    }
     if(failures){std::cerr<<failures<<" test(s) failed\n";return 1;}
     std::cout<<"ZenInfer core tests: PASS\n";return 0;
 }
