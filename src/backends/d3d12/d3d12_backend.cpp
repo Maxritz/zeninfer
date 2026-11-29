@@ -5462,6 +5462,16 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
             bool ordered = true;
             for (int i = 0; i < 12; ++i) ordered = ordered && b[i] != 0;
             for (int i = 0; ordered && i < 11; ++i) ordered = b[i + 1] > b[i];
+            if (stage_dbg) {
+                // Per-layer raw slots for the norm/QKV rows: if s100 lands after the QKV
+                // dispatches, delta is ~0 for that visit; if it is stamped twice, the
+                // second stamp shows up as a repeat of the same interval.
+                std::printf("[stage] visit=%llu layer=%zu s100=%llu s101=%llu "
+                            "delta=%llu ticks\n",
+                            (unsigned long long)s.stage_layers, layer,
+                            (unsigned long long)st[100], (unsigned long long)st[101],
+                            (unsigned long long)(st[101] > st[100] ? st[101] - st[100] : 0));
+            }
             if (stage_dbg && s.stage_layers < 3) {
                 std::printf("[stage] ordered=%d b=", ordered ? 1 : 0);
                 for (int i = 0; i < 12; ++i) std::printf("%llu ", (unsigned long long)b[i]);
