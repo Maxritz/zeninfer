@@ -145,7 +145,6 @@ if(ZEN_BUILD_D3D12)
       # skip, just moved. Each package now attaches its own copies to this target and none
       # of them owns it, so "package missing" can only ever be reported per package.
       add_custom_target(zen_redist_staging ALL
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}"
         COMMENT "Staging DirectX runtime DLLs next to the binaries")
       add_dependencies(zen_core zen_redist_staging)
 
