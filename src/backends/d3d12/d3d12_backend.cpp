@@ -1384,11 +1384,15 @@ void print_trace_report() {
         }
     }
     if (s.trace && s.ts_read) {
-        static const char* const kStage[12] = {"attn-norm", "qkv-gemm", "qk-norm",   "rope",
-                                               "kv-append", "flash",    "ffn-pre",   "ffn-gate",
-                                               "ffn-up",    "ffn-silu", "ffn-down",  "ffn-addn"};
+        // gate and up share one dispatch in ffn_prefill_record_locked(), so there is no
+        // separate up interval to measure: the pair is one row instead of a real gate
+        // followed by a ~0 us "up" that only reflected adjacent stamps.
+        static const char* const kStage[11] = {"attn-norm",  "qkv-gemm", "qk-norm",
+                                               "rope",       "kv-append", "flash",
+                                               "ffn-pre",    "ffn-gate+up", "ffn-silu",
+                                               "ffn-down",   "ffn-addn"};
         std::uint64_t tot = 0;
-        for (int i = 0; i < 12; ++i) tot += s.stage_us[i];
+        for (int i = 0; i < 11; ++i) tot += s.stage_us[i];
         // These deltas are accumulated only by the merged prefill layer submission
         // (slots 0, 100..111). Decode stamps a different range, so nothing here is
         // decode time - the table used to be printed under the decode heading, where
@@ -1396,7 +1400,7 @@ void print_trace_report() {
         std::printf("     prefill layer stages        us/layer    share  (layers=%llu)",
                     (unsigned long long)s.stage_layers);
         std::cout << std::endl;
-        for (int i = 0; i < 12; ++i) {
+        for (int i = 0; i < 11; ++i) {
             const double per = static_cast<double>(s.stage_us[i]) /
                                static_cast<double>(s.stage_layers);
             const double share = tot ? 100.0 * static_cast<double>(s.stage_us[i]) /
@@ -5442,22 +5446,27 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         const D3D12_RANGE range{0, 109 * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
             // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
-            // the earlier slots keep their published meaning.
-            static const int kSlot[13] = {0,   100, 101, 102, 103, 111, 104,
-                                          105, 106, 107, 108, 109, 110};
-            std::uint64_t b[13];
-            for (int i = 0; i < 13; ++i) b[i] = st[kSlot[i]];
+            // the earlier slots keep their published meaning. Read this table with the
+            // layer brackets off (no ZEN_D3D12_LAYERSTAMPS): those reuse slots 0 and 1,
+            // which shifts the 0->100 interval by a layer and made the norm and QKV rows
+            // read as each other (78.9 and 2.4 us instead of 3.1 and 78.5 us).
+            // Slot 106 (the post-gate stamp) is deliberately absent: gate and up are one
+            // dispatch, so its interval belongs to ffn-gate+up (105 -> 107).
+            static const int kSlot[12] = {0,   100, 101, 102, 103, 111,
+                                          104, 105, 107, 108, 109, 110};
+            std::uint64_t b[12];
+            for (int i = 0; i < 12; ++i) b[i] = st[kSlot[i]];
             bool ordered = true;
-            for (int i = 0; i < 13; ++i) ordered = ordered && b[i] != 0;
-            for (int i = 0; ordered && i < 12; ++i) ordered = b[i + 1] > b[i];
+            for (int i = 0; i < 12; ++i) ordered = ordered && b[i] != 0;
+            for (int i = 0; ordered && i < 11; ++i) ordered = b[i + 1] > b[i];
             if (stage_dbg && s.stage_layers < 3) {
                 std::printf("[stage] ordered=%d b=", ordered ? 1 : 0);
-                for (int i = 0; i < 13; ++i) std::printf("%llu ", (unsigned long long)b[i]);
+                for (int i = 0; i < 12; ++i) std::printf("%llu ", (unsigned long long)b[i]);
                 std::cout << std::endl;
             }
             if (ordered) {
                 std::uint64_t layer_us = 0;
-                for (int i = 0; i < 12; ++i) {
+                for (int i = 0; i < 11; ++i) {
                     const std::uint64_t stage_us = static_cast<std::uint64_t>(
                         static_cast<double>(b[i + 1] - b[i]) * 1000000.0 /
                         static_cast<double>(s.ts_freq));
