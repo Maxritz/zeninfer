@@ -36,6 +36,7 @@ struct Stats {
     std::uint64_t batches{};
     std::uint64_t upload_bytes{};
     std::uint64_t weight_bytes{};
+    std::uint64_t residency_band_reports{};  // traced budget-growth lines, used by reload checks
     std::uint64_t queue_us{};   // CPU time inside ExecuteCommandLists (driver acceptance)
     std::uint64_t wait_us{};    // fence wait only, GPU retire latency
     // GPU time measured by timestamp queries and tiled per layer (the twelve stage

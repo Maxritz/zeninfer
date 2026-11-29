@@ -616,8 +616,40 @@ struct State {
     Comp current_comp{Comp::Projections};
 
     std::unordered_map<const void*, WeightEntry> weights;
+    // Fused QKV / gate-up tables are part of the residency, not a function-static cache:
+    // a per-tensor release, a budget eviction and shutdown all have to drop them with the
+    // ordinary weights, or the device memory and its accounting outlive the model.
+    std::map<const std::uint8_t*, FusedMat> fused_mats;
     std::uint64_t weight_bytes{};
+    // Bumped whenever residency is cleared. A fused-table build that an eviction
+    // interrupted compares it and discards the pointers it had collected.
+    std::uint64_t residency_generation{};
 };
+
+void clear_residency(State& s) {
+    s.weights.clear();
+    s.fused_mats.clear();
+    s.weight_bytes = 0;
+    s.stats.weight_bytes = 0;
+    s.budget_band = 0;
+    ++s.residency_generation;
+}
+
+void release_fused_mat(State& s, const std::uint8_t* key) {
+    const auto it = s.fused_mats.find(key);
+    if (it == s.fused_mats.end()) return;
+    const std::uint64_t bytes = it->second.quants ? it->second.quants->GetDesc().Width : 0;
+    if (s.trace) {
+        std::printf("[d3d12] free va=0x%llx bytes=%llu (fused weights)\n",
+                    static_cast<unsigned long long>(it->second.quants
+                        ? it->second.quants->GetGPUVirtualAddress() : 0),
+                    static_cast<unsigned long long>(bytes));
+        std::fflush(stdout);
+    }
+    s.weight_bytes = s.weight_bytes >= bytes ? s.weight_bytes - bytes : 0;
+    s.fused_mats.erase(it);
+    s.stats.weight_bytes = s.weight_bytes;
+}
 
 // ============================================================================
 // D3D12 Feature Support Detection Implementation
@@ -1131,6 +1163,7 @@ void note_residency(State& s) {
     const int band = static_cast<int>((s.weight_bytes * 10) / budget);
     if (band == s.budget_band) return;
     s.budget_band = band;
+    ++s.stats.residency_band_reports;
     std::printf("[d3d12] vram model=%llu MB = %llu%% of the %llu MB residency budget\n",
                 static_cast<unsigned long long>(s.weight_bytes >> 20),
                 static_cast<unsigned long long>((s.weight_bytes * 100) / budget),
@@ -2506,9 +2539,7 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
                             s.weights.size());
                 std::fflush(stdout);
             }
-            s.weights.clear();
-            s.weight_bytes = 0;
-            s.budget_band = 0;  // log the regrowth after an eviction
+            clear_residency(s);  // log regrowth after evicting per-tensor and fused weights
         }
         if (quant_bytes + scale_bytes > budget) {
             return false;
@@ -2658,9 +2689,7 @@ WeightEntry* lookup_kquant_weights(State& s, const std::uint8_t* weights,
     if (const std::uint64_t budget = residency_budget(s)) {
         if (bytes > budget) return nullptr;
         if (s.weight_bytes > budget - bytes) {
-            s.weights.clear();
-            s.weight_bytes = 0;
-            s.budget_band = 0;  // log the regrowth after an eviction
+            clear_residency(s);  // log regrowth after evicting per-tensor and fused weights
         }
     }
     WeightEntry entry;
@@ -2752,9 +2781,8 @@ bool gemm_kquant_locked(State& s, const std::uint8_t* weights, const float* inpu
 FusedMat* ensure_fused_mat(
     State& s, const std::uint8_t* key, std::size_t columns,
     const std::vector<std::pair<const std::uint8_t*, std::size_t>>& parts) {
-    static std::map<const std::uint8_t*, FusedMat> cache;
-    auto cached = cache.find(key);
-    if (cached != cache.end()) return &cached->second;
+    auto cached = s.fused_mats.find(key);
+    if (cached != s.fused_mats.end()) return &cached->second;
 
     if (columns % kElemsPerBlock) return nullptr;
     const std::size_t blocks_per_row = columns / kElemsPerBlock;
@@ -2829,7 +2857,7 @@ FusedMat* ensure_fused_mat(
     s.weight_bytes += total;
     note_residency(s);
     s.stats.weight_bytes = s.weight_bytes;
-    auto& slot = cache[key];
+    auto& slot = s.fused_mats[key];
     slot = std::move(mk);
     return &slot;
 }
@@ -4287,9 +4315,7 @@ void shutdown() noexcept {
     s.vcache.Reset();
     s.kv_layers = s.kv_context = s.kv_heads = s.kv_head_dim = 0;
     std::vector<State::KvResidentSpan>().swap(s.kv_resident);
-    s.weights.clear();
-    s.weight_bytes = 0;
-    s.budget_band = 0;  // a reload after shutdown logs its residency again
+    clear_residency(s);  // a reload after shutdown logs its residency again
     s.ybuf.Reset();
     s.yread.Reset();
     s.stage.Reset();
@@ -6418,6 +6444,7 @@ bool gemv_q8_0_ffn(const std::uint8_t* gate, const std::uint8_t* up, const std::
 void release_q8_0_weights(const std::uint8_t* weights) noexcept {
     if (!weights) return;
     State& s=state(); std::lock_guard<std::mutex> lock(s.mutex);
+    release_fused_mat(s, weights);
     auto it=s.weights.find(weights);
     if (it!=s.weights.end() && it->second.kind==0) {
         if (s.trace) {
@@ -6431,7 +6458,7 @@ void release_q8_0_weights(const std::uint8_t* weights) noexcept {
         s.stats.weight_bytes=s.weight_bytes;
         // Reloading a model releases the old one first, so a fresh load must report its
         // growth again instead of staying silent at the band the previous model reached.
-        if (s.weights.empty()) s.budget_band = 0;
+        if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
     }
 }
 
@@ -6451,7 +6478,7 @@ void release_kquant_weights(const std::uint8_t* weights) noexcept {
         s.stats.weight_bytes=s.weight_bytes;
         // Reloading a model releases the old one first, so a fresh load must report its
         // growth again instead of staying silent at the band the previous model reached.
-        if (s.weights.empty()) s.budget_band = 0;
+        if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
     }
 }
 
@@ -7180,6 +7207,7 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
     // ZEN_D3D12_KVDIRECT=0 restores the CopyBufferRegion append path.
     const bool kv_direct = kv_direct_enabled();
     std::vector<FusedMat*> fqkv(num_layers, nullptr), fgu(num_layers, nullptr);
+    const std::uint64_t fused_generation = s.residency_generation;
     if (fuse) {
         for (std::size_t li = 0; li < num_layers; ++li) {
             fqkv[li] = ensure_fused_mat(s, layers[li].q_w, hidden,
@@ -7189,6 +7217,13 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
             fgu[li] = ensure_fused_mat(s, layers[li].gate_w, hidden,
                                        {{layers[li].gate_w, ffn_rows},
                                         {layers[li].up_w, ffn_rows}});
+        }
+        // A budget eviction during fused-table construction clears the state-owned map,
+        // so any pointers collected before it are stale. Drop the whole fused attempt for
+        // this call and let the per-tensor path run instead.
+        if (s.residency_generation != fused_generation) {
+            std::fill(fqkv.begin(), fqkv.end(), nullptr);
+            std::fill(fgu.begin(), fgu.end(), nullptr);
         }
         if (const char* t = std::getenv("ZEN_D3D12_TRACE"); t && t[0] == '1') {
             std::printf("[d3d12] pipeline: fused qkv=%s gu=%s (%zu layers)\n",

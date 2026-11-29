@@ -35,6 +35,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -72,6 +73,7 @@ struct Result {
     bool cache_hit{};
     double ms{};
     std::uint64_t weight_bytes{};
+    std::uint64_t residency_band_reports{};
 };
 
 bool run_once(zen::runtime::ModelRuntime& rt, const std::vector<std::uint32_t>& prompt,
@@ -85,13 +87,16 @@ bool run_once(zen::runtime::ModelRuntime& rt, const std::vector<std::uint32_t>& 
     result.cache_hit = out.cache_hit;
 #ifdef ZEN_HAS_D3D12
     result.weight_bytes = zen::d3d12::stats().weight_bytes;
+    result.residency_band_reports = zen::d3d12::stats().residency_band_reports;
 #endif
     return !result.ids.empty();
 }
 
 void report(const char* label, const Result& r) {
     std::cout << "  " << label << " ms=" << r.ms << " cache_hit=" << (r.cache_hit ? 1 : 0)
-              << " weight_bytes=" << r.weight_bytes << " ids=" << join(r.ids) << "\n";
+              << " weight_bytes=" << r.weight_bytes
+              << " budget_band_reports=" << r.residency_band_reports
+              << " ids=" << join(r.ids) << "\n";
 }
 
 }  // namespace
@@ -139,6 +144,12 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::cout << std::unitbuf;
     zen::diag::set_trace_enabled(false);
+#ifdef ZEN_HAS_D3D12
+    const char* trace_env = std::getenv("ZEN_D3D12_TRACE");
+    const bool trace_enabled = trace_env && trace_env[0] == '1';
+#else
+    const bool trace_enabled = false;
+#endif
     std::cout << "reload_check model=" << path.string() << " prompt=" << join(prompt)
               << " max_new=" << max_new << "\n";
 
@@ -173,7 +184,13 @@ int main(int argc, char** argv) {
     // Must be 0: everything the destructor released was resident. A huge value here means
     // the release accounting undershot and underflowed the unsigned total, which makes
     // every later upload think the VRAM budget is exhausted.
-    std::cout << "  after unload weight_bytes=" << zen::d3d12::stats().weight_bytes << "\n";
+    const auto after_unload = zen::d3d12::stats();
+    std::cout << "  after unload weight_bytes=" << after_unload.weight_bytes
+              << " budget_band_reports=" << after_unload.residency_band_reports << "\n";
+    if (first.weight_bytes && after_unload.weight_bytes != 0) {
+        std::cerr << "reload_check: MISMATCH - resident weight bytes remain after unload\n";
+        return 1;
+    }
 #endif
     auto again = zen::runtime::load_model_runtime(path, nullptr, &error);
     if (!again) {
@@ -206,6 +223,15 @@ int main(int argc, char** argv) {
     }
     if (!recomputed) {
         std::cout << "reload_check: MISMATCH - a reload was served from the prefix cache\n";
+        return 1;
+    }
+    if (resident && trace_enabled &&
+        (reloaded.residency_band_reports <= first.residency_band_reports ||
+         fresh.residency_band_reports <= reloaded.residency_band_reports)) {
+        std::cout << "reload_check: MISMATCH - traced residency growth did not reappear after release"
+                  << " (first=" << first.residency_band_reports
+                  << " reload=" << reloaded.residency_band_reports
+                  << " unload+load=" << fresh.residency_band_reports << ")\n";
         return 1;
     }
     if (!not_cumulative(reloaded) || !not_cumulative(fresh)) {

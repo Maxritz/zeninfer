@@ -697,7 +697,7 @@ if(ZEN_BUILD_TESTS)
              COMMAND zen_reload_check "${ZEN_QWEN2_SYNTHETIC}" --prompt-ids 1,2,3,4 --max-new 4)
     set_tests_properties(zen_reload_same_model PROPERTIES
       LABELS "runtime;gguf;d3d12;reload" TIMEOUT 180
-      ENVIRONMENT "ZEN_BACKEND=d3d12;ZEN_D3D12=1")
+      ENVIRONMENT "ZEN_BACKEND=d3d12;ZEN_D3D12=1;ZEN_D3D12_TRACE=1")
   endif()
   if(ZEN_GGUF_FIXTURE_1 AND ZEN_GGUF_FIXTURE_2)
     add_test(NAME zen_runtime_fixture_1 COMMAND zen_runtime_tests "${ZEN_GGUF_FIXTURE_1}" "${ZEN_GGUF_FIXTURE_2}")
