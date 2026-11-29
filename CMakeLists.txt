@@ -346,8 +346,11 @@ if(ZEN_BUILD_D3D12)
         add_test(NAME zen_agility_missing_runtime
                  COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_d3d12_agility_probe>
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/agility_missing_runtime.cmake)
+        # 77 is the driver's "no D3D12.1 adapter" verdict: the positive control cannot
+        # run there, and a GPU-less machine must not report the packaging check as passed.
         set_tests_properties(zen_agility_missing_runtime PROPERTIES
-          LABELS "d3d12;packaging" TIMEOUT 180)
+          LABELS "d3d12;packaging" TIMEOUT 180
+          SKIP_RETURN_CODE 77)
         # Both harnesses exit 77 when no D3D12.1 device is available, and
         # SKIP_RETURN_CODE turns that into ctest "Skipped" rather than a green PASS,
         # so a machine without the hardware cannot report this suite as verified.

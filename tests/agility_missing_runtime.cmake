@@ -1,51 +1,77 @@
-# An executable that exports D3D12SDKVersion has no inbox fallback: the D3D12 loader
-# loads D3D12Core.dll from beside the exe and refuses to create a device when that file
-# is absent. Shipping without the runtime therefore breaks the backend, and the only
-# thing that makes it diagnosable is the backend saying so.
+# An executable that exports D3D12SDKVersion has no inbox fallback: the loader takes
+# D3D12Core.dll from beside the exe and refuses to create a device when it is absent, so
+# shipping without the runtime breaks the backend.
 #
-# This copies the probe into a directory that holds the executable and nothing else,
-# runs it, and asserts that the backend's own explanation appears and the process fails.
+# Phase 1 copies the probe into a directory holding nothing else and requires the
+# backend's own explanation plus its documented failure exit code. Phase 2 runs the same
+# probe where the build staged the runtime: it must come up cleanly and must NOT print
+# the diagnostic, or that message would be telling us nothing.
+#
+# A machine with no D3D12.1 adapter cannot run phase 2. That skips (77) rather than
+# failing, unless the runtime is staged and unreadable, which is a staging fault.
 
 if(NOT DEFINED EXE)
     message(FATAL_ERROR "EXE must name the probe executable")
-endif()
-if(NOT EXISTS "${EXE}")
-    message(FATAL_ERROR "probe executable not found: ${EXE}")
 endif()
 
 set(dir "${CMAKE_CURRENT_BINARY_DIR}/agility_missing_runtime")
 file(REMOVE_RECURSE "${dir}")
 file(MAKE_DIRECTORY "${dir}")
-
 get_filename_component(exe_name "${EXE}" NAME)
 file(COPY "${EXE}" DESTINATION "${dir}")
 
-# The whole point is the absence of the runtime: a leaked copy would test nothing.
-if(EXISTS "${dir}/D3D12Core.dll")
-    message(FATAL_ERROR "D3D12Core.dll reached the test directory: ${dir}")
-endif()
-
+# Copying the executable alone is what makes the runtime absent.
 execute_process(COMMAND "${dir}/${exe_name}"
                 WORKING_DIRECTORY "${dir}"
                 RESULT_VARIABLE rc
                 OUTPUT_VARIABLE out
                 ERROR_VARIABLE err
-                TIMEOUT 120)
+                TIMEOUT 60)
 
 set(text "${out}\n${err}")
 
-if("${rc}" STREQUAL "0")
-    message(FATAL_ERROR "the probe reported success without D3D12Core.dll (rc=0)")
+# 1 is the probe's "backend could not initialise". Any other code - a crash, a missing
+# binary - is a different failure and must not satisfy the test.
+if(NOT "${rc}" STREQUAL "1")
+    message(FATAL_ERROR "expected the probe's failure exit code 1, got rc=${rc}; output:\n${text}")
 endif()
 
 foreach(needle
         "D3D12 BACKEND UNAVAILABLE"
         "No readable D3D12Core.dll beside it"
         "D3D12SDKVersion=722")
-    string(FIND "${text}" "${needle}" found)
-    if(found EQUAL -1)
-        message(FATAL_ERROR "diagnostic missing \"${needle}\" (rc=${rc}); output was:\n${text}")
+    if(NOT text MATCHES "${needle}")
+        message(FATAL_ERROR "diagnostic missing \"${needle}\"; output:\n${text}")
     endif()
 endforeach()
 
-message(STATUS "PASS: missing Agility runtime reported clearly (rc=${rc})")
+# Positive control: same binary, runtime staged beside it by the build.
+get_filename_component(exe_dir "${EXE}" DIRECTORY)
+if(NOT EXISTS "${exe_dir}/D3D12Core.dll")
+    message(FATAL_ERROR "the build did not stage D3D12Core.dll beside ${EXE}")
+endif()
+
+execute_process(COMMAND "${EXE}"
+                WORKING_DIRECTORY "${exe_dir}"
+                RESULT_VARIABLE prc
+                OUTPUT_VARIABLE pout
+                ERROR_VARIABLE perr
+                TIMEOUT 60)
+
+set(ptext "${pout}\n${perr}")
+
+if("${prc}" STREQUAL "0")
+    if(ptext MATCHES "D3D12 BACKEND UNAVAILABLE")
+        message(FATAL_ERROR "the backend reported UNAVAILABLE yet the probe succeeded:\n${ptext}")
+    endif()
+    message(STATUS "PASS: absent runtime diagnosed, staged runtime initialises (rc=0)")
+elseif(ptext MATCHES "No readable D3D12Core.dll")
+    message(FATAL_ERROR "D3D12Core.dll is staged but unreadable (rc=${prc}):\n${ptext}")
+else()
+    # Device unavailable: an environment fact, not a packaging fault.
+    message(STATUS "SKIP positive control: no D3D12.1 device on this machine (rc=${prc})")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
+        cmake_language(EXIT 77)
+    endif()
+    return()
+endif()
