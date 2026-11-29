@@ -34,6 +34,13 @@
 // bytes. Keep the one-wave mapping and spend the effort on fewer reductions per
 // key, not on staging.
 //
+// Confirmed again on the head_dim 64 shape (Llama-3.2-1B, 32 heads, 8 kv heads) by a
+// groupshared variant that staged one kv_head's K/V and served all four query heads of
+// the GQA group from it: 4x less global traffic for 13.4/34.9/58.7/82.1 ms -> 25.1/
+// 72.9/120.4/168.1 ms at start_pos 0/2048/4096/6144 (zen_d3d12_flash_parity --bench,
+// best of 12). Quartering the reads doubles the time, so the cost is the per-key chain
+// and the barriers, not bandwidth. That variant is not in the tree; this is the record.
+//
 // The arithmetic per token is unchanged and in the same order as the legacy
 // kernel - partial products in lane order, one WaveActiveSum, the same online
 // rescaling - so a token's result is bit-identical to what

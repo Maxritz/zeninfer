@@ -3867,22 +3867,9 @@ bool flash_attention_prefill(const float* q, const float* k, const float* v, flo
     // Use params buffer for constant data
     std::memcpy(s.params_cpu, &cb, sizeof(cb));
     
-    // Prefill attention kernel: keys-across-lanes, 8 tokens per wave, or legacy.
-    const FlashKernel fk = flash_kernel_pick(s, heads, kv_heads, head_dim);
-
-    if (s.trace) {
-        std::printf("[d3d12] flash_attention: kernel=%s\n", flash_kernel_name(fk));
-    }
-
-    // Set up root signature and pipeline
-    s.list->SetComputeRootSignature(s.root.Get());
-    ID3D12PipelineState* flash_pso = s.pso_flash_attn.Get();
-    if (fk == FlashKernel::Tokens8) {
-        flash_pso = s.pso_flash_tile.Get();
-    } else if (fk == FlashKernel::Keys32) {
-        flash_pso = s.pso_flash_keys.Get();
-    }
-    s.list->SetPipelineState(flash_pso);
+    // Kernel choice, root signature and PSO are bound by flash_record_locked below (it
+    // repeats the pick because the fused front calls it directly); binding them here as
+    // well only installed a pipeline that the next call replaced before any dispatch.
     if (q_on_device) {
         transition(s, s.front_dev.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
