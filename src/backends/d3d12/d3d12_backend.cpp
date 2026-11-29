@@ -82,6 +82,9 @@ constexpr std::uint32_t kFlashTokensPerWorkgroup = ZEN_FLASH_TOKENS_PER_WORKGROU
 #include "repack.h"
 #include "zen/d3d12_backend.h"
 #include "zen/diagnostics.h"
+#if defined(ZEN_HAS_DSTORAGE)
+namespace zen::d3d12 { bool dstorage_measure_file(void*, const wchar_t*, std::uint64_t, std::uint64_t*, std::uint64_t*) noexcept; }
+#endif
 #include "zen/kernels.h"
 
 using Microsoft::WRL::ComPtr;
@@ -4259,6 +4262,30 @@ const AdapterInfo* info() noexcept {
 }
 
 const Stats& stats() noexcept { return state().stats; }
+
+#if defined(ZEN_HAS_DSTORAGE)
+bool measure_dstorage_file(const wchar_t* path, std::uint64_t file_bytes) noexcept {
+    const char* enabled = std::getenv("ZEN_DSTORAGE");
+    if (!enabled || enabled[0] != '1' || !path || !file_bytes) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s) || !s.adapter.gpu_upload_heap_supported) {
+        ++s.stats.dstorage_measure_failures;
+        return false;
+    }
+    std::uint64_t bytes = 0, elapsed_us = 0;
+    if (!dstorage_measure_file(s.device.Get(), path, file_bytes, &bytes, &elapsed_us) ||
+        bytes != file_bytes || !elapsed_us) {
+        ++s.stats.dstorage_measure_failures;
+        return false;
+    }
+    s.stats.dstorage_measure_bytes += bytes;
+    s.stats.dstorage_measure_us += elapsed_us;
+    return true;
+}
+#else
+bool measure_dstorage_file(const wchar_t*, std::uint64_t) noexcept { return false; }
+#endif
 
 void trace_report() {
     print_trace_report();

@@ -51,6 +51,18 @@ that 921 ms is residency setup, not prefill — runs 2+ show `upload_ms=0`
 GPU tokens are greedy-identical to CPU on these runs (e.g. Qwen3-4B:
 `198,75902,198,67512,198,698,785,914` on both backends).
 
+## DirectStorage standalone file-read diagnostic
+
+An earlier standalone file-to-`GPU_UPLOAD` measurement recorded **4.94–5.04 GB/s**.
+A repeat with the current isolated diagnostic on Llama-3.2-1B Q8_0 (1259 MiB) read
+all bytes in 361–363 ms (**3.63–3.65 GB/s**, two runs, `ZEN_DSTORAGE=1`). These are
+raw file-to-upload-buffer transfer samples; they are not weight-load timings.
+
+The diagnostic is **not wired into weight upload**: weights still use the existing
+mapped-file/repack path. Its throughput is **not comparable to `upload_ms`**, which also
+covers repacking, D3D12 staging transfers and residency setup. The numbers are kept
+separate deliberately; they do not establish a weight-upload improvement.
+
 ## Defaults that produce these numbers
 
 - D3D12 GPU is **default-on** when a 12.1 device opens; opt out with

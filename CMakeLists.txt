@@ -9,6 +9,8 @@ option(ZEN_BUILD_D3D12 "Build the Direct3D 12.1 compute backend (Windows/MSVC)" 
 option(ZEN_BUILD_HIP "Build the AMD HIP (ROCm) compute backend" OFF)
 set(ZEN_D3D12_AGILITY_DIR "H:/llamadx/update/microsoft.direct3d.d3d12.1.722.0-preview" CACHE PATH
     "DirectX Agility SDK package root (enables D3D12_OPTIONS16 / GPU upload heaps)")
+set(ZEN_DSTORAGE_DIR "H:/llamadx/update/microsoft.direct3d.directstorage.1.4.0-preview1-2603.504" CACHE PATH
+    "DirectStorage package root (native/include + native/lib/x64)")
 set(ZEN_HIP_ROCM_DIR "" CACHE PATH "ROCm install root containing bin/hipcc")
 set(ZEN_HIP_ARCH "gfx1201" CACHE STRING "AMDGPU target for the HIP kernels")
 set(ZEN_GGUF_FIXTURE_1 "" CACHE FILEPATH "Optional real GGUF fixture for runtime CTest")
@@ -187,6 +189,31 @@ if(ZEN_BUILD_D3D12)
       else()
         message(WARNING "Agility SDK not found: falling back to the inbox D3D12 runtime, "
                         "GPU upload heaps will report unsupported")
+      endif()
+
+      # Optional standalone DirectStorage read-through measurement. This is not connected
+      # to the model weight upload path and its rate is not comparable with upload_ms.
+      set(ZEN_DSTORAGE_INC "${ZEN_DSTORAGE_DIR}/native/include")
+      set(ZEN_DSTORAGE_LIB "${ZEN_DSTORAGE_DIR}/native/lib/x64/dstorage.lib")
+      set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/native/bin/x64")
+      if(EXISTS "${ZEN_DSTORAGE_INC}/dstorage.h" AND EXISTS "${ZEN_DSTORAGE_LIB}")
+        target_include_directories(zen_core PRIVATE "${ZEN_DSTORAGE_INC}")
+        target_link_libraries(zen_core PUBLIC "${ZEN_DSTORAGE_LIB}")
+        target_compile_definitions(zen_core PUBLIC ZEN_HAS_DSTORAGE=1)
+        target_sources(zen_core PRIVATE src/backends/d3d12/dstorage_loader.cpp)
+        foreach(zen_ds_dll dstorage.dll dstoragecore.dll)
+          if(EXISTS "${ZEN_DSTORAGE_BIN}/${zen_ds_dll}")
+            add_custom_command(TARGET zen_redist_staging POST_BUILD
+              COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                      "${ZEN_DSTORAGE_BIN}/${zen_ds_dll}"
+                      "${CMAKE_BINARY_DIR}/${zen_ds_dll}"
+              COMMENT "  ${zen_ds_dll} (DirectStorage)")
+          endif()
+        endforeach()
+        message(STATUS "DirectStorage standalone measurement enabled from ${ZEN_DSTORAGE_DIR} "
+                       "(ZEN_DSTORAGE=1; not used for weight uploads)")
+      else()
+        message(STATUS "DirectStorage package not found at '${ZEN_DSTORAGE_DIR}'; standalone measurement unavailable")
       endif()
 
       target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)

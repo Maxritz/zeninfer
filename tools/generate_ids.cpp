@@ -7,6 +7,8 @@
 #include "zen/hip_backend.h"
 #endif
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
 #include <charconv>
 #include <iostream>
 #include <string>
@@ -39,6 +41,25 @@ int main(int argc,char**argv){
     auto model=zen::runtime::load_model_runtime(argv[1],nullptr,&error);
     const double load_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-load_start).count();
     if(!model){std::cerr<<"load failed: "<<error<<"\n";return 1;}
+#ifdef ZEN_HAS_D3D12
+    if(const char* ds=std::getenv("ZEN_DSTORAGE");ds&&ds[0]=='1'){
+        std::error_code ec;
+        const auto bytes=std::filesystem::file_size(argv[1],ec);
+        const bool ok=!ec&&bytes>0&&zen::d3d12::measure_dstorage_file(
+            std::filesystem::path(argv[1]).wstring().c_str(),bytes);
+        const auto& ds_stats=zen::d3d12::stats();
+        const double gb_s=ds_stats.dstorage_measure_us
+            ? (static_cast<double>(ds_stats.dstorage_measure_bytes)/1e9) /
+                  (static_cast<double>(ds_stats.dstorage_measure_us)/1e6)
+            : 0.0;
+        std::cout<<"dstorage_measure: standalone file-to-GPU_UPLOAD only; not weight upload, "
+                    "not comparable to upload_ms; ok="<<(ok?1:0)
+                 <<" MB="<<(ds_stats.dstorage_measure_bytes>>20)
+                 <<" ms="<<(ds_stats.dstorage_measure_us/1000)
+                 <<" GB_s="<<gb_s
+                 <<" failures="<<ds_stats.dstorage_measure_failures<<"\n";
+    }
+#endif
     zen::runtime::Generation out;std::string generated_text;
     if(has_text){
         if(!model->tokenize(prompt_text,prompt)){std::cerr<<"tokenisation failed or tokenizer unavailable\n";return 1;}
