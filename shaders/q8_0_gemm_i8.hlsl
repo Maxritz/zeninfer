@@ -15,7 +15,9 @@
 // out *slower*: it needed 23.5 KB of shared memory per workgroup, which cost about
 // four times the residency. So this kernel is latency-bound, not barrier-bound, and
 // the lever is work per thread at a small footprint - hence an 8-row x 4-token micro
-// tile (32 accumulators, 8.2 KB shared) on a 128-row x 64-token tile.
+// tile on a 128-row x 128-token workgroup tile: two micro-tiles per thread, so a B
+// block staged once serves both 64-token subtiles instead of being restreamed by a
+// second workgroup.
 //
 // That conclusion was measured again with the dispatch repeated inside one submission
 // (gemm bench, reps=20, which removes the host copy that used to dominate a single
@@ -81,7 +83,8 @@ ByteAddressBuffer         xraw   : register(t2);  // [token][columns] float32
 StructuredBuffer<float>   xscale : register(t3);  // unused here, keeps the root layout
 RWStructuredBuffer<float> yvec   : register(u0);  // [token][rows]
 
-#define TM 64u                     // tokens per workgroup tile
+#define TM 128u                    // tokens per workgroup tile (two 64-token subtiles)
+#define TS 64u                     // tokens per subtile
 #define RM 128u                    // rows per workgroup tile
 #define KC 32u                     // columns per K step: exactly one Q8_0 block
 #define KG (KC / 4u)               // 8 four-byte groups: one dp4a each
@@ -125,21 +128,29 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint x_g0 = x_scol >> 2u;         // 0, 2, 4, 6
 
     const uint w_row = row0 + w_srow;
-    const uint x_tok = tok0 + x_stok;
     const bool w_ok = w_row < rows;
-    const bool x_ok = x_tok < token_count;
-    const uint x_row_va = (x_tok * cols) * 4u;
+    // Per-subtile token, validity and activation row address, indexed by subtile so
+    // the load, quantise and dot stages below are one loop body instead of two.
+    const uint x_tok[2] = {tok0 + x_stok, tok0 + x_stok + TS};
+    const bool x_ok[2] = {x_tok[0] < token_count, x_tok[1] < token_count};
+    const uint x_row_va[2] = {(x_tok[0] * cols) * 4u, (x_tok[1] * cols) * 4u};
     const uint w_base_va = (w_row * blocks_per_row) * 32u + w_soff;
     const uint s_base = w_row * blocks_per_row;
 
-    float acc[8][4];
+    // Two 4-token micro-tiles per thread, one per 64-token subtile: the B block
+    // staged once per K step feeds both, which is the whole point of the wider tile.
+    float acc[2][8][4];
     [unroll]
-    for (uint i = 0; i < 8; ++i)
+    for (uint s = 0; s < 2; ++s)
     {
         [unroll]
-        for (uint j = 0; j < 4; ++j)
+        for (uint i = 0; i < 8; ++i)
         {
-            acc[i][j] = 0.0f;
+            [unroll]
+            for (uint j = 0; j < 4; ++j)
+            {
+                acc[s][i][j] = 0.0f;
+            }
         }
     }
 
@@ -160,42 +171,61 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     for (uint b = 0; b < blocks_per_row; ++b)
     {
-        // ---- activations: one global read of this block's 32 floats, kept in
-        // registers for both the maximum and the quantisation.
-        float xv[8];
+        // ---- activations: one global read of this block's 32 floats per subtile,
+        // kept in registers for both the maximum and the quantisation.
+        float xv[2][8];
         [unroll]
-        for (uint j = 0; j < 8; ++j)
+        for (uint s = 0; s < 2; ++s)
         {
-            xv[j] = 0.0f;
+            [unroll]
+            for (uint j = 0; j < 8; ++j)
+            {
+                xv[s][j] = 0.0f;
+            }
         }
-        if (x_ok)
+        [unroll]
+        for (uint s = 0; s < 2; ++s)
         {
+            if (!x_ok[s])
+            {
+                continue;
+            }
 #if I8_ABLATE_NO_GLOBAL
-            xv[0] = 0.25f + b; xv[1] = 0.5f;  xv[2] = 0.75f;      xv[3] = 1.0f;
-            xv[4] = 1.25f;    xv[5] = 1.5f;  xv[6] = 1.75f;      xv[7] = 2.0f + tid;
+            xv[s][0] = 0.25f + b; xv[s][1] = 0.5f;  xv[s][2] = 0.75f;     xv[s][3] = 1.0f;
+            xv[s][4] = 1.25f;     xv[s][5] = 1.5f;  xv[s][6] = 1.75f;     xv[s][7] = 2.0f + tid + s;
 #else
-            const uint xb = x_row_va + (b * 32u + x_scol) * 4u;
+            const uint xb = x_row_va[s] + (b * 32u + x_scol) * 4u;
             const float4 a = asfloat(xraw.Load<float4>(xb));
             const float4 c = asfloat(xraw.Load<float4>(xb + 16u));
-            xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
-            xv[4] = c.x; xv[5] = c.y; xv[6] = c.z; xv[7] = c.w;
+            xv[s][0] = a.x; xv[s][1] = a.y; xv[s][2] = a.z; xv[s][3] = a.w;
+            xv[s][4] = c.x; xv[s][5] = c.y; xv[s][6] = c.z; xv[s][7] = c.w;
 #endif
         }
 
         // ---- block maximum over the four threads that share this token: xor within
         // the quad, which is the same four consecutive lanes on wave32 and wave64.
-        float amax = 0.0f;
-        [unroll]
-        for (uint j = 0; j < 8; ++j)
-        {
-            const float m = xv[j] < 0.0f ? -xv[j] : xv[j];
-            amax = m > amax ? m : amax;
-        }
         const uint lane = WaveGetLaneIndex();
-        amax = max(amax, WaveReadLaneAt(amax, lane ^ 1u));
-        amax = max(amax, WaveReadLaneAt(amax, lane ^ 2u));
+        float amax[2];
+        [unroll]
+        for (uint s = 0; s < 2; ++s)
+        {
+            float m0 = 0.0f;
+            [unroll]
+            for (uint j = 0; j < 8; ++j)
+            {
+                const float m = xv[s][j] < 0.0f ? -xv[s][j] : xv[s][j];
+                m0 = m > m0 ? m : m0;
+            }
+            m0 = max(m0, WaveReadLaneAt(m0, lane ^ 1u));
+            amax[s] = max(m0, WaveReadLaneAt(m0, lane ^ 2u));
+        }
 
-        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        float inv[2];
+        [unroll]
+        for (uint s = 0; s < 2; ++s)
+        {
+            inv[s] = amax[s] > 0.0f ? 127.0f / amax[s] : 0.0f;
+        }
 
         // ---- prefetch block b + 1 before anything blocks on the current block.
         uint4 wp_next = wp;
@@ -215,75 +245,87 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         ws[w_g0 + 2u][w_srow] = wp.z;
         ws[w_g0 + 3u][w_srow] = wp.w;
         wsc[w_srow] = wscale;
-        xsc[x_stok] = amax > 0.0f ? amax / 127.0f : 0.0f;
 
-        uint xq0 = 0u;
-        uint xq1 = 0u;
         [unroll]
-        for (uint j = 0; j < 4; ++j)
+        for (uint s = 0; s < 2; ++s)
         {
-            const float v0 = min(max(xv[j] * inv, -127.0f), 127.0f);
-            const float v1 = min(max(xv[j + 4u] * inv, -127.0f), 127.0f);
-            xq0 |= ((uint)((int)round(v0) & 0xFF)) << (j * 8u);
-            xq1 |= ((uint)((int)round(v1) & 0xFF)) << (j * 8u);
-        }
-        xs[x_g0 + 0u][x_stok] = xq0;
-        xs[x_g0 + 1u][x_stok] = xq1;
-
-        GroupMemoryBarrierWithGroupSync();
-
-        // ---- this block's 32 columns into the 8x4 micro-tile, all in int32
-        int dot[8][4];
-        [unroll]
-        for (uint i = 0; i < 8; ++i)
-        {
+            const uint xt = x_stok + s * TS;
+            xsc[xt] = amax[s] > 0.0f ? amax[s] / 127.0f : 0.0f;
+            uint xq0 = 0u;
+            uint xq1 = 0u;
             [unroll]
             for (uint j = 0; j < 4; ++j)
             {
-                dot[i][j] = 0;
+                const float v0 = min(max(xv[s][j] * inv[s], -127.0f), 127.0f);
+                const float v1 = min(max(xv[s][j + 4u] * inv[s], -127.0f), 127.0f);
+                xq0 |= ((uint)((int)round(v0) & 0xFF)) << (j * 8u);
+                xq1 |= ((uint)((int)round(v1) & 0xFF)) << (j * 8u);
             }
+            xs[x_g0 + 0u][xt] = xq0;
+            xs[x_g0 + 1u][xt] = xq1;
         }
 
+        GroupMemoryBarrierWithGroupSync();
+
+        // ---- this block's 32 columns into both 8x4 micro-tiles, all in int32. The
+        // staged B rows (ws) are read once per subtile from shared memory, so the
+        // global B load above is amortised over 128 tokens instead of 64.
         [unroll]
-        for (uint g = 0; g < KG; ++g)
+        for (uint s = 0; s < 2; ++s)
         {
-#if I8_ABLATE_NO_LDS
-            const int x0 = (int)(0x02020202u * (g + 1u) + tid);
-            const int x1 = (int)(0x03030303u ^ (g * 5u + tid));
-            const int x2 = (int)(0x04040404u + g * 9u + tid);
-            const int x3 = (int)(0x05050505u ^ (g + tid));
-#else
-            const int x0 = (int)xs[g][t_base + 0u];
-            const int x1 = (int)xs[g][t_base + 1u];
-            const int x2 = (int)xs[g][t_base + 2u];
-            const int x3 = (int)xs[g][t_base + 3u];
-#endif
+            const uint tb = t_base + s * TS;
+            int dot[8][4];
             [unroll]
             for (uint i = 0; i < 8; ++i)
             {
-#if I8_ABLATE_NO_LDS
-                const int w = (int)(0x01010101u * (g + 2u) + i);
-#else
-                const int w = (int)ws[g][r_base + i];
-#endif
-                dot[i][0] = dot4add_i8packed(w, x0, dot[i][0]);
-#if !I8_ABLATE_FEWER_DOTS
-                dot[i][1] = dot4add_i8packed(w, x1, dot[i][1]);
-                dot[i][2] = dot4add_i8packed(w, x2, dot[i][2]);
-                dot[i][3] = dot4add_i8packed(w, x3, dot[i][3]);
-#endif
+                [unroll]
+                for (uint j = 0; j < 4; ++j)
+                {
+                    dot[i][j] = 0;
+                }
             }
-        }
 
-        // ---- one scale pair per output element per block
-        [unroll]
-        for (uint i = 0; i < 8; ++i)
-        {
-            const float wsc_i = wsc[r_base + i];
-            acc[i][0] += (float)dot[i][0] * (wsc_i * xsc[t_base + 0u]);
-            acc[i][1] += (float)dot[i][1] * (wsc_i * xsc[t_base + 1u]);
-            acc[i][2] += (float)dot[i][2] * (wsc_i * xsc[t_base + 2u]);
-            acc[i][3] += (float)dot[i][3] * (wsc_i * xsc[t_base + 3u]);
+            [unroll]
+            for (uint g = 0; g < KG; ++g)
+            {
+#if I8_ABLATE_NO_LDS
+                const int x0 = (int)(0x02020202u * (g + 1u) + tid + s);
+                const int x1 = (int)(0x03030303u ^ (g * 5u + tid + s));
+                const int x2 = (int)(0x04040404u + g * 9u + tid + s);
+                const int x3 = (int)(0x05050505u ^ (g + tid + s));
+#else
+                const int x0 = (int)xs[g][tb + 0u];
+                const int x1 = (int)xs[g][tb + 1u];
+                const int x2 = (int)xs[g][tb + 2u];
+                const int x3 = (int)xs[g][tb + 3u];
+#endif
+                [unroll]
+                for (uint i = 0; i < 8; ++i)
+                {
+#if I8_ABLATE_NO_LDS
+                    const int w = (int)(0x01010101u * (g + 2u) + i);
+#else
+                    const int w = (int)ws[g][r_base + i];
+#endif
+                    dot[i][0] = dot4add_i8packed(w, x0, dot[i][0]);
+#if !I8_ABLATE_FEWER_DOTS
+                    dot[i][1] = dot4add_i8packed(w, x1, dot[i][1]);
+                    dot[i][2] = dot4add_i8packed(w, x2, dot[i][2]);
+                    dot[i][3] = dot4add_i8packed(w, x3, dot[i][3]);
+#endif
+                }
+            }
+
+            // ---- one scale pair per output element per block
+            [unroll]
+            for (uint i = 0; i < 8; ++i)
+            {
+                const float wsc_i = wsc[r_base + i];
+                acc[s][i][0] += (float)dot[i][0] * (wsc_i * xsc[tb + 0u]);
+                acc[s][i][1] += (float)dot[i][1] * (wsc_i * xsc[tb + 1u]);
+                acc[s][i][2] += (float)dot[i][2] * (wsc_i * xsc[tb + 2u]);
+                acc[s][i][3] += (float)dot[i][3] * (wsc_i * xsc[tb + 3u]);
+            }
         }
 
         GroupMemoryBarrierWithGroupSync();
@@ -292,22 +334,26 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         wscale = wscale_next;
     }
 
-    // acc[i][j] is row r_base+i, token t_base+j.
+    // acc[s][i][j] is row r_base+i, token (t_base+j) within subtile s.
     [unroll]
-    for (uint i = 0; i < 8; ++i)
+    for (uint s = 0; s < 2; ++s)
     {
-        const uint row = row0 + r_base + i;
-        if (row >= rows)
-        {
-            continue;
-        }
         [unroll]
-        for (uint j = 0; j < 4; ++j)
+        for (uint i = 0; i < 8; ++i)
         {
-            const uint tok = tok0 + t_base + j;
-            if (tok < token_count)
+            const uint row = row0 + r_base + i;
+            if (row >= rows)
             {
-                yvec[tok * rows + row] = acc[i][j];
+                continue;
+            }
+            [unroll]
+            for (uint j = 0; j < 4; ++j)
+            {
+                const uint tok = tok0 + s * TS + t_base + j;
+                if (tok < token_count)
+                {
+                    yvec[tok * rows + row] = acc[s][i][j];
+                }
             }
         }
     }

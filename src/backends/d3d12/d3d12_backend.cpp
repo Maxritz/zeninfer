@@ -3188,7 +3188,7 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
         // Integer kernel tile: 128 rows x 64 tokens, 8x4 accumulators per thread.
         constexpr std::uint32_t kRowsPerGroupI8 = 128;
         s.list->Dispatch(static_cast<UINT>((rows + kRowsPerGroupI8 - 1) / kRowsPerGroupI8),
-                         static_cast<UINT>((tokens + kTokensPerTileT - 1) / kTokensPerTileT),
+                         static_cast<UINT>((tokens + 127u) / 128u),
                          1);
     } else if (use_t) {
         // One workgroup per (64-row, 64-token) output tile. The kernel reads only
@@ -3401,8 +3401,10 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
             std::fflush(stdout);
         }
         if (use_i8_b) {
+            // 128 rows x 128 tokens per workgroup: the tile covers two 64-token
+            // subtiles so each staged B block is consumed by both.
             s.list->Dispatch(static_cast<UINT>((tasks[i].rows + 127u) / 128u),
-                             static_cast<UINT>((tokens + 63u) / 64u), 1);
+                             static_cast<UINT>((tokens + 127u) / 128u), 1);
         } else if (use_t_b) {
             s.list->Dispatch(static_cast<UINT>((tasks[i].rows + 63u) / 64u),
                              static_cast<UINT>((tokens + 63u) / 64u), 1);
@@ -5252,7 +5254,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         s.list->SetComputeRootUnorderedAccessView(5, i == 2 ? av + out_off[2] : yv + out_off[i]);
         if (use_i8) {
             s.list->Dispatch(static_cast<UINT>((wrows[i] + 127u) / 128u),
-                             static_cast<UINT>((tokens + 63u) / 64u), 1);
+                             static_cast<UINT>((tokens + 127u) / 128u), 1);
         } else if (use_t) {
             s.list->Dispatch(static_cast<UINT>((wrows[i] + 63u) / 64u),
                              static_cast<UINT>((tokens + 63u) / 64u), 1);
@@ -9141,7 +9143,7 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
     // Tile geometry differs: the integer kernel is a 2-D grid of 128-row x 64-token
     // workgroups, the fp32 tiles are 1-D row tiles with an internal token loop.
     constexpr std::uint32_t kRowsI8 = 128;
-    constexpr std::uint32_t kTokI8 = 64;
+    constexpr std::uint32_t kTokI8 = 128;  // two 64-token subtiles per workgroup
     auto gemm_groups_x = [&](std::size_t r) {
         return use_i8 ? static_cast<UINT>((r + kRowsI8 - 1) / kRowsI8)
                       : static_cast<UINT>((r + rpg - 1) / rpg);
