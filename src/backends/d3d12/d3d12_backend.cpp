@@ -308,7 +308,9 @@ struct State {
     // local-memory budget (DXGI 1.4). Held so residency decisions re-read the budget
     // while the process runs instead of trusting the heap size measured once.
     ComPtr<IDXGIAdapter3> adapter3;
-    int budget_band{-1};  // tenths of the budget already printed
+    // Tenths of the budget already reported. Starts at 0 so the first print is the 10%
+    // crossing: a first tensor rounds to "0 MB (0%)", which reads as nothing uploaded.
+    int budget_band{0};
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -1066,24 +1068,22 @@ std::uint64_t residency_budget(State& s) {
     return std::min(heap, live);
 }
 
-// Reports the model's share of the budget once per tenth crossed. A print per weight
-// tensor would be ~110 lines per load for Q8_0 Llama-3.2-1B, and coarser bands than a
-// tenth say nothing about a model that occupies 11% of the budget; tenths show the
-// residency growing without burying the rest of the log.
+// Reports the model's share of the budget once per tenth crossed, starting at the first
+// tenth: a print per weight tensor would be ~110 lines per load for Q8_0 Llama-3.2-1B,
+// coarser bands than a tenth say nothing about a model that occupies 11% of the budget,
+// and the init line already carries the heap, the DXGI budget and the usage, so repeating
+// them on every band only makes the line long. An eviction resets the band, which bounds
+// a thrashing load at ten lines per cycle rather than one per tensor.
 void note_residency(State& s) {
     const std::uint64_t budget = residency_budget(s);
     if (!budget) return;
     const int band = static_cast<int>((s.weight_bytes * 10) / budget);
     if (band == s.budget_band) return;
     s.budget_band = band;
-    std::printf("[d3d12] vram model=%llu MB (%llu%% of budget) budget=%llu MB "
-                "local_budget=%llu MB in_use=%llu MB heap=%llu MB\n",
+    std::printf("[d3d12] vram model=%llu MB = %llu%% of the %llu MB residency budget\n",
                 static_cast<unsigned long long>(s.weight_bytes >> 20),
                 static_cast<unsigned long long>((s.weight_bytes * 100) / budget),
-                static_cast<unsigned long long>(budget >> 20),
-                static_cast<unsigned long long>(s.adapter.local_budget >> 20),
-                static_cast<unsigned long long>(s.adapter.local_usage >> 20),
-                static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20));
+                static_cast<unsigned long long>(budget >> 20));
     std::fflush(stdout);
 }
 
@@ -1796,14 +1796,23 @@ bool init_locked(State& s) {
     }
     // One line so a log can explain the residency decisions that follow, and so a user
     // whose VRAM is half taken can see why the model stayed smaller than it could be.
+    // A failed query leaves local_budget at 0, which is reported as unavailable rather
+    // than as "0 MB": that would read as a GPU with no VRAM while the model loads fine.
     if (s.adapter.dedicated_vram || s.adapter.local_budget) {
         const std::uint64_t budget = residency_budget(s);
-        std::printf("[d3d12] vram heap=%llu MB local_budget=%llu MB in_use=%llu MB "
-                    "residency_budget=%llu MB\n",
-                    static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20),
-                    static_cast<unsigned long long>(s.adapter.local_budget >> 20),
-                    static_cast<unsigned long long>(s.adapter.local_usage >> 20),
-                    static_cast<unsigned long long>(budget >> 20));
+        if (s.adapter.local_budget) {
+            std::printf("[d3d12] vram heap=%llu MB local_budget=%llu MB in_use=%llu MB "
+                        "residency_budget=%llu MB\n",
+                        static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20),
+                        static_cast<unsigned long long>(s.adapter.local_budget >> 20),
+                        static_cast<unsigned long long>(s.adapter.local_usage >> 20),
+                        static_cast<unsigned long long>(budget >> 20));
+        } else {
+            std::printf("[d3d12] vram heap=%llu MB local_budget=unavailable "
+                        "residency_budget=%llu MB (heap-based)\n",
+                        static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20),
+                        static_cast<unsigned long long>(budget >> 20));
+        }
         std::fflush(stdout);
     }
 
