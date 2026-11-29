@@ -139,13 +139,10 @@ if(ZEN_BUILD_D3D12)
         ${ZEN_D3D12_SHADER_HEADERS})
       target_include_directories(zen_core PRIVATE "${ZEN_SHADER_OUT}")
 
-      # Runtime DLL staging lives on one target that is created whether or not either SDK
-      # is installed. It used to be created inside the Agility branch, which meant a machine
-      # without the Agility package silently ignored -DZEN_DSTORAGE_DIR: the same silent
-      # skip, just moved. Each package now attaches its own copies to this target and none
-      # of them owns it, so "package missing" can only ever be reported per package.
+      # Agility runtime DLL staging is separate from zen_core's link libraries so every
+      # D3D12 executable gets the matching runtime beside it.
       add_custom_target(zen_redist_staging ALL
-        COMMENT "Staging DirectX runtime DLLs next to the binaries")
+        COMMENT "Staging the Direct3D Agility runtime next to the binaries")
       add_dependencies(zen_core zen_redist_staging)
 
       # Agility SDK: the newer d3d12.h must win over the Windows SDK's copy, and the
@@ -192,57 +189,6 @@ if(ZEN_BUILD_D3D12)
                         "GPU upload heaps will report unsupported")
       endif()
 
-      # DirectStorage staging: independent of the Agility package, because the two are
-      # separate downloads and a build with one but not the other is normal. The package
-      # only exists in a NuGet layout, so its location is a cache variable instead of a
-      # fixed guess under the source tree (the two legacy relative paths are still probed
-      # when none is given). Either the package root or its bin/x64 directory is accepted.
-      set(ZEN_DSTORAGE_DIR "" CACHE PATH
-          "DirectStorage package root (native/bin/x64), that bin/x64 directory, or a bare dstorage.dll directory (empty probes ../directstorage)")
-      set(ZEN_DSTORAGE_BIN "")
-      if(ZEN_DSTORAGE_DIR)
-        if(EXISTS "${ZEN_DSTORAGE_DIR}/dstorage.dll")
-          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}")
-        elseif(EXISTS "${ZEN_DSTORAGE_DIR}/native/bin/x64/dstorage.dll")
-          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/native/bin/x64")
-        elseif(EXISTS "${ZEN_DSTORAGE_DIR}/bin/x64/dstorage.dll")
-          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/bin/x64")
-        else()
-          message(WARNING "ZEN_DSTORAGE_DIR='${ZEN_DSTORAGE_DIR}' holds no dstorage.dll "
-                          "(looked there and in bin/x64); staging skipped")
-        endif()
-      else()
-        foreach(zen_ds_probe
-                "${CMAKE_CURRENT_SOURCE_DIR}/../directstorage/native/bin/x64"
-                "${CMAKE_CURRENT_SOURCE_DIR}/../../directstorage/native/bin/x64")
-          if(NOT ZEN_DSTORAGE_BIN AND EXISTS "${zen_ds_probe}/dstorage.dll")
-            set(ZEN_DSTORAGE_BIN "${zen_ds_probe}")
-          endif()
-        endforeach()
-      endif()
-      if(ZEN_DSTORAGE_BIN)
-        # dstorage.dll is the API surface and dstoragecore.dll the implementation: the
-        # loader resolves the second one from beside the first, so a build that ships
-        # only dstorage.dll fails at the first DStorageGetFactory call with a loader
-        # error rather than a missing entry point. Older packages shipped just
-        # dstorage.dll, so the second copy is conditional on it existing.
-        add_custom_command(TARGET zen_redist_staging POST_BUILD
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEN_DSTORAGE_BIN}/dstorage.dll"
-                  "${CMAKE_BINARY_DIR}/dstorage.dll"
-          COMMENT "  dstorage.dll (DirectStorage)")
-        if(EXISTS "${ZEN_DSTORAGE_BIN}/dstoragecore.dll")
-          add_custom_command(TARGET zen_redist_staging POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "${ZEN_DSTORAGE_BIN}/dstoragecore.dll"
-                    "${CMAKE_BINARY_DIR}/dstoragecore.dll"
-            COMMENT "  dstoragecore.dll (DirectStorage)")
-        endif()
-        message(STATUS "DirectStorage runtime staged from ${ZEN_DSTORAGE_BIN}")
-      else()
-        message(STATUS "DirectStorage package not found; staging skipped "
-                       "(pass -DZEN_DSTORAGE_DIR=<package root or bin/x64>)")
-      endif()
       target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)
       # Version: read D3D12Core.dll's file version to explain an Agility SDK mismatch
       # when the device fails to open (d3d12_backend.cpp report_init_failure).
