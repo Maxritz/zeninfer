@@ -14,11 +14,14 @@
 // and the fma contraction dxc performs, not an indexing error.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "zen/d3d12_backend.h"
@@ -134,12 +137,88 @@ bool run(std::size_t tokens, std::size_t heads, std::size_t kv_heads, std::size_
     return pass;
 }
 
+// Timing mode: one prefill dispatch at an arbitrary absolute start position, so the cost
+// of the attention kernel can be measured against the prefix length it walks. Skips the
+// CPU reference (parity is covered above) and reports best-of-N wall time per dispatch.
+int bench(std::size_t tokens, std::size_t start_pos, std::size_t context, std::size_t reps) {
+    // Llama-3.2-1B shape, the one the tiled kernels target.
+    const std::size_t heads = 32, kv_heads = 8, head_dim = 64;
+    const std::size_t q_width = heads * head_dim;
+    const std::size_t kv_width = kv_heads * head_dim;
+    const float inv_scale = 1.0f / std::sqrt(float(head_dim));
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    if (!zen::d3d12::kv_cache_configure(1, context, kv_heads, head_dim)) {
+        std::printf("FAIL[bench]: kv_cache_configure\n");
+        return 1;
+    }
+    const std::size_t populated = tokens + start_pos;
+    std::vector<float> kstore(populated * kv_width), vstore(populated * kv_width);
+    for (float& e : kstore) e = dist(rng);
+    for (float& e : vstore) e = dist(rng);
+    std::vector<std::size_t> layers(populated, 0), positions(populated);
+    std::vector<const float*> ks(populated), vs(populated);
+    for (std::size_t t = 0; t < populated; ++t) {
+        positions[t] = t;
+        ks[t] = kstore.data() + t * kv_width;
+        vs[t] = vstore.data() + t * kv_width;
+    }
+    if (!zen::d3d12::kv_cache_append_batched(layers.data(), populated, positions.data(), ks.data(),
+                                             vs.data(), kv_heads, head_dim)) {
+        std::printf("FAIL[bench]: kv_cache_append_batched\n");
+        return 1;
+    }
+
+    std::vector<float> q(tokens * q_width), got(tokens * q_width, 0.0f);
+    for (float& e : q) e = dist(rng);
+    auto dispatch = [&] {
+        return zen::d3d12::flash_attention_prefill(q.data(), nullptr, nullptr, got.data(), tokens,
+                                                  heads, kv_heads, head_dim, inv_scale, 0,
+                                                  start_pos, context, kv_heads, head_dim);
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (!dispatch()) {
+            std::printf("FAIL[bench]: warmup dispatch\n");
+            return 1;
+        }
+    }
+
+    double best = 1e30, total = 0.0;
+    for (std::size_t r = 0; r < reps; ++r) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!dispatch()) {
+            std::printf("FAIL[bench]: dispatch\n");
+            return 1;
+        }
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        best = std::min(best, ms);
+        total += ms;
+    }
+    // K/V bytes read: every visible key is read once per query head of its GQA group.
+    double keys = 0.0;
+    for (std::size_t t = 0; t < tokens; ++t) keys += double(start_pos + t + 1);
+    const double kv_bytes = keys * (heads / kv_heads) * head_dim * 2 * sizeof(float);
+    std::printf("bench tokens=%zu start=%zu ctx=%zu  best=%.3f ms  mean=%.3f ms  "
+                "kv_read=%.2f GB  best_GBps=%.0f\n",
+                tokens, start_pos, context, best, total / double(reps), kv_bytes / 1e9,
+                kv_bytes / (best * 1e-3) / 1e9);
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (!zen::d3d12::enabled()) {
         std::printf("SKIP: no D3D12.1 backend\n");
         return 77;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        const auto arg = [&](int i, std::size_t dflt) {
+            return i < argc ? std::size_t(std::atoi(argv[i])) : dflt;
+        };
+        return bench(arg(2, 2048), arg(3, 0), arg(4, 8192), arg(5, 15));
     }
 
     bool ok = true;
