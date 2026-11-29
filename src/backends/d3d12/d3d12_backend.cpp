@@ -317,7 +317,9 @@ enum class Comp : int {
 // The stage table never reads 0: it starts at 112, a stamp emitted wherever TRACE is on
 // regardless of whether the layer brackets are. That is what decouples the two regimes.
 namespace ts {
-constexpr UINT kLayerBracketOrigin = 0;
+// Slot 0 is any bracket's origin, not the table's: several lists open their own single
+// bracket here, and the stage table deliberately does not read it.
+constexpr UINT kBracketOrigin = 0;
 constexpr UINT kLayerBracketFirst = 1;
 constexpr UINT kOpStampFirst = 41;
 // 100 marks the end of the attention norm dispatch. Nothing reads it: the table's first
@@ -7418,7 +7420,8 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         // source is s.ybuf's a_fin region, which sits in UAV after the previous
         // layer's residual add; a pair of transitions makes it a COPY_SOURCE.
         if (layer_ts || (op_ts && li == 0)) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1 + 2 * li);
+            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                             ts::kLayerBracketFirst + 2 * li);
         }
         transition_on(list, s.hin.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                       D3D12_RESOURCE_STATE_COPY_DEST);
@@ -8008,7 +8011,8 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
 
     // Submit the single command list, then wait once for all layers.
     if (layer_ts) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * num_layers + 1);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                         ts::kLayerBracketFirst + 2 * num_layers);
     } else if (op_ts) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, op_end_slot);
     }
