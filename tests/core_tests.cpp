@@ -513,33 +513,67 @@ int main(){
             for(const std::size_t T:{std::size_t(2),std::size_t(3),std::size_t(4),std::size_t(5),std::size_t(8),std::size_t(12),std::size_t(32),std::size_t(171)}){
                 std::vector<float> xin(T*cols);
                 for(std::size_t t=0;t<T;++t)for(std::size_t c=0;c<cols;++c)xin[t*cols+c]=float(int((t*7+c)%15)-7)*0.017f+float(int((t*13+c*3)%7)-3)*0.001f;
-                std::vector<double> expect(T*rows);
-                for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){double sum=0;for(std::size_t c=0;c<cols;++c)sum+=double(ref[r*cols+c])*xin[t*cols+c];expect[t*rows+r]=sum;}
+                // scale is sum|w*x| for the same element: the magnitude a float summation's
+                // rounding error is proportional to, however far the terms cancel in the
+                // result. Gathered in the same pass as the reference, because a CPU or fp32
+                // device kernel misses the result-relative bound on most elements of a
+                // cancelled shape, and recomputing a dot per miss costs four times as much
+                // (measured: 8 s -> 35 s for the CPU sweep).
+                std::vector<double> expect(T*rows),scale(T*rows);
+                for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
+                    double sum=0,mag=0;
+                    for(std::size_t c=0;c<cols;++c){const double p=double(ref[r*cols+c])*xin[t*cols+c];sum+=p;mag+=std::abs(p);}
+                    expect[t*rows+r]=sum;scale[t*rows+r]=mag;
+                }
+                // The model is a function of (ref, x, cols) alone, so it is built once per
+                // shape instead of once per worker count: every element needs it, and
+                // rebuilding it for the second run would double the sweep's run time.
+                std::vector<double> model;
                 for(const unsigned workers:{1u,4u}){
                     std::vector<float> out(T*rows,0.0f);
                     CHECK(quant::gemm(*q8fmt,packed.data(),xin.data(),out.data(),T,rows,cols,1.0f,workers));
                     const bool i8=device_int8_gemm_route();   // the device opens lazily inside gemm
-                    double maxerr=0;std::size_t wt=0,wr=0;
-                    for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){double e=std::abs(double(out[t*rows+r])-expect[t*rows+r]);if(e>maxerr){maxerr=e;wt=t;wr=r;}}
-                    // An exact kernel served this shape when the reference already agrees: the
-                    // CPU path, or a device call it declined (rows < the 128-row tile does that).
-                    // Those must clear the strict bound; only a genuinely int8 result gets the
-                    // model gate, so the model is never asked to explain an exact kernel.
-                    const double exact_tol=1.5e-3*std::max(1.0,std::abs(expect[wt*rows+wr]));
-                    if(maxerr<=exact_tol){}
-                    else if(i8){
-                        // The checked element is the one furthest from the exact reference, so
-                        // the model comparison lands where the kernel deviates most.
-                        const double got=double(out[wt*rows+wr]);
-                        const double model=int8_activation_value(ref,xin.data(),cols,wr,wt);
-                        const double model_tol=1.0e-3*std::max(1.0,std::abs(model));
-                        if(std::abs(got-model)<=model_tol){++int8_model_passes;}
-                        else if(cols%32!=0&&maxerr<=int8_activation_tol(ref,xin.data(),cols,wr,wt)){++int8_fallback_passes;}
-                        else{
-                            std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" modelerr="<<std::abs(got-model)<<" model_tol="<<model_tol<<" exacterr="<<maxerr<<" model="<<model<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;
+                    if(i8&&model.empty()){
+                        model.resize(T*rows);
+                        for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r)
+                            model[t*rows+r]=int8_activation_value(ref,xin.data(),cols,r,t);
+                    }
+                    // Every element is compared, not just the one furthest from the reference.
+                    // A defect confined to one 32-value block of one row - a dropped block, a
+                    // doubled scale - leaves the worst element looking normal while that row is
+                    // wrong, which is exactly the shader bug this sweep exists to catch; a single
+                    // worst-element check passes it. Order per element is unchanged: the exact
+                    // reference first (the CPU path, or a device call that declined this shape,
+                    // must match it outright), then the int8-activation model when the kernel
+                    // really is the int8 one, then the worst-case bound only where the model does
+                    // not describe the shape (cols % 32 != 0).
+                    std::size_t reported=0;
+                    for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
+                        const double got=double(out[t*rows+r]);
+                        const double ex=expect[t*rows+r];
+                        const double err=std::abs(got-ex);
+                        // Two terms, because a float kernel's error has two sources. The first is
+                        // the result-relative slack the sweep has always used. The second is the
+                        // accumulation scale above: rounding along a different summation order is
+                        // proportional to the sum of the term magnitudes, not to the result, so an
+                        // element whose terms cancel to |result| < 1 carries the same absolute
+                        // error as its large neighbours and a result-relative bound alone rejects
+                        // it. The factor is calibrated by the sweep (the failure line prints the
+                        // scale it was measured against) and stays far below one dropped 32-value
+                        // block, which moves such an element by two orders of magnitude more.
+                        const double exact_tol=1.5e-3*std::max(1.0,std::abs(ex))+2.0e-5*scale[t*rows+r];
+                        if(err<=exact_tol)continue;   // an exact kernel served it
+                        if(!i8){
+                            // Only the first few failures print: a real defect would otherwise
+                            // bury the log in one line per element.
+                            if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" exacterr="<<err<<" tol="<<exact_tol<<" scale="<<scale[t*rows+r]<<" at(t="<<t<<",r="<<r<<")\n";
+                            ++failures;continue;
                         }
-                    }else{
-                        std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" maxerr="<<maxerr<<" tol="<<exact_tol<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;
+                        const double model_tol=1.0e-3*std::max(1.0,std::abs(model[t*rows+r]));
+                        if(std::abs(got-model[t*rows+r])<=model_tol){++int8_model_passes;continue;}
+                        if(cols%32!=0&&std::abs(got-ex)<=int8_activation_tol(ref,xin.data(),cols,r,t)){++int8_fallback_passes;continue;}
+                        if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" modelerr="<<std::abs(got-model[t*rows+r])<<" model_tol="<<model_tol<<" exacterr="<<std::abs(got-ex)<<" at(t="<<t<<",r="<<r<<")\n";
+                        ++failures;
                     }
                 }
 #ifdef ZEN_HAS_AVX2_KERNELS
