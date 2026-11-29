@@ -251,6 +251,10 @@ if(ZEN_BUILD_D3D12)
 
       add_executable(zen_d3d12_probe tools/d3d12_probe.cpp)
       target_link_libraries(zen_d3d12_probe PRIVATE d3d12 dxgi)
+      # Model-free backend probe: the agility test runs it from a directory without the
+      # staged runtime to prove the failure is diagnosed rather than silent.
+      add_executable(zen_d3d12_agility_probe tools/d3d12_agility_probe.cpp)
+      target_link_libraries(zen_d3d12_agility_probe PRIVATE zen_core)
 
       add_executable(zen_d3d12_parity tools/d3d12_parity.cpp)
       target_link_libraries(zen_d3d12_parity PRIVATE zen_core)
@@ -336,6 +340,14 @@ if(ZEN_BUILD_D3D12)
       add_executable(zen_sherlock tools/zen_sherlock.cpp)
       target_link_libraries(zen_sherlock PRIVATE zen_model_adapters)
       if(ZEN_BUILD_TESTS)
+        # Copying the probe where D3D12Core.dll is absent must still produce the
+        # backend's explanation, because an executable that exports D3D12SDKVersion
+        # has no inbox fallback: without it the device simply never opens.
+        add_test(NAME zen_agility_missing_runtime
+                 COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_d3d12_agility_probe>
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/agility_missing_runtime.cmake)
+        set_tests_properties(zen_agility_missing_runtime PROPERTIES
+          LABELS "d3d12;packaging" TIMEOUT 180)
         # Both harnesses exit 77 when no D3D12.1 device is available, and
         # SKIP_RETURN_CODE turns that into ctest "Skipped" rather than a green PASS,
         # so a machine without the hardware cannot report this suite as verified.
