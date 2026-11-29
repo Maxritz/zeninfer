@@ -5446,10 +5446,13 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         const D3D12_RANGE range{0, 109 * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
             // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
-            // the earlier slots keep their published meaning. Read this table with the
-            // layer brackets off (no ZEN_D3D12_LAYERSTAMPS): those reuse slots 0 and 1,
-            // which shifts the 0->100 interval by a layer and made the norm and QKV rows
-            // read as each other (78.9 and 2.4 us instead of 3.1 and 78.5 us).
+            // the earlier slots keep their published meaning. The attn-norm and qkv-gemm
+            // rows are NOT trustworthy: the same ~82 us is split between them differently
+            // from run to run. Both 3.1/78.5 us and 77.9/4.4 us have been observed, with
+            // ZEN_D3D12_LAYERSTAMPS on and off, and a debug dump of the raw boundaries
+            // shows slots 100 and 101 adjacent in the GPU timeline itself - so the cause
+            // is not the layer brackets and is not this table's arithmetic. Cause not yet
+            // identified; read those two rows as one ~82 us block until it is.
             // Slot 106 (the post-gate stamp) is deliberately absent: gate and up are one
             // dispatch, so its interval belongs to ffn-gate+up (105 -> 107).
             static const int kSlot[12] = {0,   100, 101, 102, 103, 111,
