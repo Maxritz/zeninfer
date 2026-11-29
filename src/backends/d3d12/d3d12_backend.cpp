@@ -295,6 +295,54 @@ enum class Comp : int {
     Count
 };
 
+// Timestamp heap layout. One 128-slot heap serves four diagnostic regimes that are
+// enabled by different switches, so every consumer names its slots here instead of at the
+// call site. Two defects in this file's history came from exactly that: a slot read while
+// nothing had stamped it (the stage table started on slot 0, which is emitted only when the
+// layer brackets are on, so it was silently skipped past 20 layers) and two regimes
+// disagreeing about what a number meant.
+//
+//   slot(s)     owner                        enabled by
+//   0           layer-bracket origin         TRACE, <=20 layers
+//   1..2L+1     per-layer brackets, 2/layer  same
+//   34..40      decode prologue stamps       OPSTAMPS
+//   41..57      layer-0 op stamps            OPSTAMPS  (kOpStampFirst)
+//   58..62      barrier / drain straddle     OPSTAMPS
+//   70..73      pre-attention bisection      OPSTAMPS  (exploratory, read back)
+//   100         attention norm end (legacy)  TRACE     (unused by the table)
+//   101..111    stage table boundaries       TRACE     (106 unused: gate|up merged)
+//   112         stage table origin           TRACE     (kTableStart)
+//   124..125    whole decode token           TRACE     (kTokenStart/kTokenEnd)
+//
+// The stage table never reads 0: it starts at 112, a stamp emitted wherever TRACE is on
+// regardless of whether the layer brackets are. That is what decouples the two regimes.
+namespace ts {
+constexpr UINT kLayerBracketOrigin = 0;
+constexpr UINT kLayerBracketFirst = 1;
+constexpr UINT kOpStampFirst = 41;
+// 100 marks the end of the attention norm dispatch. Nothing reads it: the table's first
+// boundary is kStageNormQkv (101), which is where the norm and QKV GEMMs end together.
+constexpr UINT kAttentionNormEndLegacy = 100;
+constexpr UINT kStageNormQkv = 101;
+constexpr UINT kStageQkNorm = 102;
+constexpr UINT kStageRope = 103;
+constexpr UINT kStageKvAppend = 111;
+constexpr UINT kStageFlash = 104;
+constexpr UINT kStageFfnPre = 105;
+// 106 is the gate|up boundary that the merged dispatch removed; kept unused and named so
+// the gap in the table is deliberate rather than a missing stamp.
+constexpr UINT kStageGateUpRetired = 106;
+constexpr UINT kStageSilu = 107;
+constexpr UINT kStageDown = 108;
+constexpr UINT kStageAddn = 109;
+constexpr UINT kStageFfnAddnEnd = 110;
+constexpr UINT kTableStart = 112;
+constexpr UINT kTableResolveCount = 113;  // slots 0..112 inclusive
+constexpr UINT kTokenStart = 124;
+constexpr UINT kTokenEnd = 125;
+constexpr UINT kHeapCount = 128;
+}  // namespace ts
+
 struct State {
     std::mutex mutex;
     bool ready{};
@@ -5236,7 +5284,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     transition(s, s.attn_norm_dev.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 100);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kAttentionNormEndLegacy);
     }
     // The QKV GEMMs below inherit the PSO the list was reset with, so the norm has to
     // hand it back: leaving pso_rms bound ran all three projections through RmsNorm.
@@ -5273,7 +5321,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     transition(s, s.attn_norm_dev.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 101);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageNormQkv);
     }
 
 
@@ -5318,7 +5366,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     }
 
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 102);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageQkNorm);
     }
 
     // 3. RoPE. Source is the GEMM output (SRV), destination the rotated staging buffer
@@ -5352,7 +5400,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     s.list->Dispatch(static_cast<UINT>((tokens * kv_width + 255u) / 256u), 1, 1);
 
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 103);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageRope);
     }
 
     // 4. KV cache append straight from device memory. Both rows come from the staging
@@ -5379,7 +5427,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     transition(s, s.vcache.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 111);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageKvAppend);
     }
 
     // 5. Flash attention in the SAME submission: Q is the buffer rope just filled and
@@ -5422,7 +5470,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 104);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageFlash);
     }
 
     if (ffn) {
@@ -5449,7 +5497,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     // boundary is skipped whole instead of being reported as a bogus delta.
     if (s.trace && s.ts_read) {
         std::uint64_t* st = nullptr;
-        const D3D12_RANGE range{0, 113 * sizeof(std::uint64_t)};
+        const D3D12_RANGE range{0, ts::kTableResolveCount * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
             // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
             // the earlier slots keep their published meaning. Slot 106 is absent because
@@ -5457,7 +5505,12 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
             // not two kernel times: probes read 100->101 as 1.2-6.4 us while an adjacent
             // stamp sat 0.2-0.8 us behind it, with both values advancing every layer, so
             // the pair reflects EndQuery's issue ordering rather than dispatch retirement.
-            static const int kSlot[11] = {112, 101, 102, 103, 111, 104, 105, 107, 108, 109, 110};
+            static const int kSlot[11] = {ts::kTableStart,    ts::kStageNormQkv,
+                                         ts::kStageQkNorm,   ts::kStageRope,
+                                         ts::kStageKvAppend, ts::kStageFlash,
+                                         ts::kStageFfnPre,   ts::kStageSilu,
+                                         ts::kStageDown,     ts::kStageAddn,
+                                         ts::kStageFfnAddnEnd};
             std::uint64_t b[11];
             for (int i = 0; i < 11; ++i) b[i] = st[kSlot[i]];
             bool ordered = true;
@@ -7249,11 +7302,8 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
     if (layer_ts || op_ts) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     }
-    // Whole-token bracket: 124 opens here and 125 closes just before the single resolve,
-    // so one delta covers every layer plus the LM head of one decode token. The component
-    // counters overlap and cannot be summed into a token time; this pair can.
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 124);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kTokenStart);
     }
     const UINT op_stamp_first = 41; // layer-0 op stamps live at 41..57
 
@@ -7963,20 +8013,25 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, op_end_slot);
     }
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 125);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kTokenEnd);
     }
     if (layer_ts || op_ts) {
         // Resolve the whole heap (128 slots): layer-0 op stamps sit at 41..57, so
         // a count large enough to cover them removes count bookkeeping. Slots
         // that were never stamped resolve as stale values and go unused.
         s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0,
-                                 128, s.ts_read.Get(), 0);
+                                 ts::kHeapCount, s.ts_read.Get(), 0);
     }
     if (FAILED(s.list->Close())) return false;
     {
         const auto pipe_start = std::chrono::steady_clock::now();
         ID3D12CommandList* lists[] = {s.list.Get()};
-        s.queue->ExecuteCommandLists(1, lists);
+        {
+            // Driver acceptance only: this returns once the list is queued, so it
+            // separates submission cost from the wait that follows it.
+            zen::diag::Scope sub("decode.submit", zen::diag::Phase::host);
+            s.queue->ExecuteCommandLists(1, lists);
+        }
         ++s.stats.submits;
         s.stats.batches += static_cast<std::uint64_t>(num_layers);
         {
@@ -8015,9 +8070,9 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                 std::uint64_t* stamps = nullptr;
                 const D3D12_RANGE ts_range{0, sizeof(std::uint64_t) * 128};
                 if (SUCCEEDED(s.ts_read->Map(0, &ts_range, reinterpret_cast<void**>(&stamps)))) {
-                    if (stamps[125] > stamps[124]) {
+                    if (stamps[ts::kTokenEnd] > stamps[ts::kTokenStart]) {
                         const double token_us =
-                            static_cast<double>(stamps[125] - stamps[124]) * 1000000.0 /
+                            static_cast<double>(stamps[ts::kTokenEnd] - stamps[ts::kTokenStart]) * 1000000.0 /
                             static_cast<double>(s.ts_freq);
                         // 1.31 GB per token: 16 layers x 64.6 MB of Q8_0 weights plus the
                         // 279 MB LM head. Against device-busy time, not wall.
@@ -9301,7 +9356,7 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->SetComputeRootUnorderedAccessView(5, b_base + b_u);
     s.list->Dispatch(static_cast<UINT>(plan.groups_ffn), gemm_groups_y, 1);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 107);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageSilu);
     }
 
     // 6. SiLU(gate)*up into A.f  (B becomes the SRV again).
@@ -9317,7 +9372,7 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->Dispatch(silu_groups, 1, 1);
 
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 108);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageDown);
     }
 
     // 7. down GEMM: B.d = W_down @ A.f
@@ -9334,7 +9389,7 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->SetComputeRootUnorderedAccessView(5, b_base + b_d);
     s.list->Dispatch(static_cast<UINT>(plan.groups_hidden), gemm_groups_y, 1);
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 109);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageAddn);
     }
 
     // 8. final residual: A.fin = B.h1 + B.d
@@ -9351,7 +9406,7 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->Dispatch(addn_groups, 1, 1);
 
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 110);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageFfnAddnEnd);
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     }
     transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
