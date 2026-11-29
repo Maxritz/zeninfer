@@ -23,6 +23,19 @@
 //
 // The timestamp bracket around a *group* of dispatches is the only bracket this
 // tree trusts; the per-dispatch brackets collapse (see the plan's M0 section).
+//
+// Repetition and spread: ffn-down at T=256 has measured 0.386 and 0.484 ms on the
+// same binary minutes apart, wider than most effects worth chasing. So one
+// invocation now takes RUNS spaced samples per shape and reports the MEDIAN with
+// its min..max spread, and prints ffn_down/ffn_gate - a ratio whose two halves are
+// measured in the same window, so a clock or power drop that moves every shape
+// together cancels out. A shape whose spread exceeds SPREAD_LIMIT percent is
+// marked UNSTABLE: quote the ratio, not the milliseconds.
+//
+// There is no in-process GPU core clock to record: D3D12 exposes none, and the
+// Windows WMI/PDM counters on this driver report utilisation, not frequency. The
+// gate shape is the clock proxy for that reason - it is the one row the KV and
+// tile work must never move.
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 #include "zen/d3d12_backend.h"
@@ -58,12 +72,39 @@ void fill_q8(std::vector<std::uint8_t>& w, std::size_t rows, std::size_t cols, s
     }
 }
 
+struct Stats {
+    double median{};
+    double lo{};
+    double hi{};
+    double spread_pct{};  // (hi - lo) / median
+    bool unstable{};
+};
+
+Stats summarise(std::vector<double> v, double limit_pct) {
+    Stats s;
+    if (v.empty()) return s;
+    std::sort(v.begin(), v.end());
+    const std::size_t n = v.size();
+    s.median = (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    s.lo = v.front();
+    s.hi = v.back();
+    s.spread_pct = s.median > 0.0 ? 100.0 * (s.hi - s.lo) / s.median : 0.0;
+    s.unstable = s.spread_pct > limit_pct;
+    return s;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::size_t tokens = argc > 1 ? static_cast<std::size_t>(std::atoi(argv[1])) : 128;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 3;
     const std::size_t reps = argc > 3 ? static_cast<std::size_t>(std::atoi(argv[3])) : 20;
+    const int runs = argc > 4 ? std::atoi(argv[4]) : 3;
+    const unsigned spacing_s = [] {
+        const char* e = std::getenv("BENCH_SPACING");
+        return e ? static_cast<unsigned>(std::atoi(e)) : 8u;
+    }();
+    constexpr double kSpreadLimitPct = 5.0;
 
     if (!zen::d3d12::enabled()) {
         std::printf("SKIP: D3D12 backend is not selected - set ZEN_BACKEND=d3d12\n");
@@ -78,9 +119,25 @@ int main(int argc, char** argv) {
         {2048, 2048, "attn_q"},
     };
 
+    // Init lazily here so the header can name the adapter and its budget; without
+    // this the bench would report "(unknown)" because info() is only populated by
+    // the first backend call, which has not happened yet.
+    zen::d3d12::init();
+    const zen::d3d12::AdapterInfo* ai = zen::d3d12::info();
+    std::printf("bench tokens=%zu iters=%d reps=%zu runs=%d spacing=%us spread_limit=%.0f%%\n",
+                tokens, iters, reps, runs, spacing_s, kSpreadLimitPct);
+    std::printf("adapter %s", ai && ai->name[0] ? ai->name : "(unknown)");
+    if (ai && ai->local_budget) {
+        std::printf(" local_budget=%llu MiB in_use=%llu MiB",
+                    (unsigned long long)(ai->local_budget >> 20),
+                    (unsigned long long)(ai->local_usage >> 20));
+    }
+    std::printf("\n\n");
+
     std::mt19937 rng(7);
-    double total_flops = 0.0, total_ms = 0.0, total_device_ms = 0.0;
-    unsigned device_samples = 0;
+    double gate_median = 0.0;
+    double down_median = 0.0;
+    bool any_unstable = false;
 
     for (const auto& sh : shapes) {
         std::vector<std::uint8_t> w;
@@ -90,52 +147,52 @@ int main(int argc, char** argv) {
         for (float& v : x) v = d(rng);
         std::vector<float> y(tokens * sh.rows, 0.0f);
 
-        // Cold call pays the repack + VRAM upload.
+        // Cold call pays the repack + VRAM upload and is not part of any sample.
         if (!zen::d3d12::gemm_q8_0(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols)) {
             std::printf("%-9s rows=%-5zu cols=%-5zu FAILED (kernel unavailable)\n",
                         sh.name, sh.rows, sh.cols);
             continue;
         }
 
+        std::vector<double> per_run;
+        per_run.reserve(static_cast<std::size_t>(runs));
         zen::d3d12::GemmTiming timing{};
-        double best_per_rep = 1e9;
-        for (int i = 0; i < iters; ++i) {
-            const auto t = Clock::now();
-            if (!zen::d3d12::gemm_q8_0_timed(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols,
-                                             reps, &timing)) {
-                std::printf("%-9s failed on iter %d\n", sh.name, i);
-                return 1;
+        for (int run = 0; run < runs; ++run) {
+            if (run) std::this_thread::sleep_for(std::chrono::seconds(spacing_s));
+            double best = 1e9;
+            for (int i = 0; i < iters; ++i) {
+                const auto t = Clock::now();
+                if (!zen::d3d12::gemm_q8_0_timed(w.data(), x.data(), y.data(), tokens, sh.rows,
+                                                 sh.cols, reps, &timing)) {
+                    std::printf("%-9s failed on iter %d\n", sh.name, i);
+                    return 1;
+                }
+                best = std::min(best, ms_since(t) / static_cast<double>(reps));
             }
-            const double per_rep = ms_since(t) / static_cast<double>(reps);
-            best_per_rep = per_rep < best_per_rep ? per_rep : best_per_rep;
+            per_run.push_back(best);
         }
 
+        const Stats s = summarise(per_run, kSpreadLimitPct);
+        any_unstable = any_unstable || s.unstable;
         const double flops = 2.0 * double(tokens) * double(sh.rows) * double(sh.cols);
-        const double tflops = flops / (best_per_rep / 1000.0) / 1e12;
-        total_flops += flops;
-        total_ms += best_per_rep;
+        const double tflops = flops / (s.median / 1000.0) / 1e12;
+        if (std::strcmp(sh.name, "ffn_gate") == 0) gate_median = s.median;
+        if (std::strcmp(sh.name, "ffn_down") == 0) down_median = s.median;
 
-        // Device stamp, when the bracket around the whole repetition group produced
-        // one. This is the same quantity as best_per_rep minus the 1/reps host copy,
-        // so a close agreement is the cross-check; a 0.00 here means "not measured".
-        char dev[96];
-        if (timing.samples != 0 && timing.dispatch_us > 0.0) {
-            const double dev_ms = timing.dispatch_us / 1000.0;
-            total_device_ms += dev_ms;
-            ++device_samples;
-            std::snprintf(dev, sizeof(dev), "device=%6.3f ms (%6.2f TFLOP/s)",
-                          dev_ms, flops / (dev_ms / 1000.0) / 1e12);
-        } else {
-            std::snprintf(dev, sizeof(dev), "device=not measured");
-        }
-        std::printf("%-9s %5zux%-5zu t=%-4zu reps=%-3zu kernel=%7.3f ms (%6.2f TFLOP/s) %s\n",
-                    sh.name, sh.rows, sh.cols, tokens, reps, best_per_rep, tflops, dev);
+        std::printf("%-9s %5zux%-5zu t=%-4zu median=%7.3f ms (%6.2f TFLOP/s) "
+                    "min=%6.3f max=%6.3f spread=%5.1f%%%s\n",
+                    sh.name, sh.rows, sh.cols, tokens, s.median, tflops,
+                    s.lo, s.hi, s.spread_pct, s.unstable ? "  UNSTABLE" : "");
     }
 
-    if (total_ms > 0) {
-        std::printf("TOTAL kernel %7.3f ms -> %6.2f TFLOP/s (one layer's 4 big matmuls; "
-                    "8000 tok/s needs ~15.4)\n",
-                    total_ms, total_flops / (total_ms / 1000.0) / 1e12);
+    if (gate_median > 0.0 && down_median > 0.0) {
+        std::printf("\nffn_down / ffn_gate = %.3f  (clock-drift cancelling; "
+                    "parity is 1.000 by arithmetic, above it the kernel is behind)\n",
+                    down_median / gate_median);
+    }
+    if (any_unstable) {
+        std::printf("at least one shape spread more than %.0f%%: quote the ratio, or "
+                    "re-run when the machine is quieter\n", kSpreadLimitPct);
     }
     return 0;
 }
