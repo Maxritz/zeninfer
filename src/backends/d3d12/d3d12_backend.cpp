@@ -7250,6 +7250,12 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
     if (layer_ts || op_ts) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     }
+    // Whole-token bracket: 124 opens here and 125 closes just before the single resolve,
+    // so one delta covers every layer plus the LM head of one decode token. The component
+    // counters overlap and cannot be summed into a token time; this pair can.
+    if (s.trace) {
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 124);
+    }
     const UINT op_stamp_first = 41; // layer-0 op stamps live at 41..57
 
     // datt is the only scratch buffer that alternates state every layer (attention
@@ -7957,6 +7963,9 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
     } else if (op_ts) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, op_end_slot);
     }
+    if (s.trace) {
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 125);
+    }
     if (layer_ts || op_ts) {
         // Resolve the whole heap (128 slots): layer-0 op stamps sit at 41..57, so
         // a count large enough to cover them removes count bookkeeping. Slots
@@ -8007,6 +8016,16 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                 std::uint64_t* stamps = nullptr;
                 const D3D12_RANGE ts_range{0, sizeof(std::uint64_t) * 128};
                 if (SUCCEEDED(s.ts_read->Map(0, &ts_range, reinterpret_cast<void**>(&stamps)))) {
+                    if (stamps[125] > stamps[124]) {
+                        const double token_us =
+                            static_cast<double>(stamps[125] - stamps[124]) * 1000000.0 /
+                            static_cast<double>(s.ts_freq);
+                        // 1.31 GB per token: 16 layers x 64.6 MB of Q8_0 weights plus the
+                        // 279 MB LM head. Against device-busy time, not wall.
+                        std::printf("[d3d12] decode token device-busy %.1f us = %.0f GB/s "
+                                    "(1.31 GB/token)\n",
+                                    token_us, token_us > 0.0 ? 1310.0 / token_us * 1000.0 : 0.0);
+                    }
                     const auto stamp_us = [freq = s.ts_freq](std::uint64_t a, std::uint64_t b) {
                         return a <= b ? static_cast<double>(b - a) * 1e6 /
                                         static_cast<double>(freq) : 0.0;
