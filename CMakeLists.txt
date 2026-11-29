@@ -139,6 +139,16 @@ if(ZEN_BUILD_D3D12)
         ${ZEN_D3D12_SHADER_HEADERS})
       target_include_directories(zen_core PRIVATE "${ZEN_SHADER_OUT}")
 
+      # Runtime DLL staging lives on one target that is created whether or not either SDK
+      # is installed. It used to be created inside the Agility branch, which meant a machine
+      # without the Agility package silently ignored -DZEN_DSTORAGE_DIR: the same silent
+      # skip, just moved. Each package now attaches its own copies to this target and none
+      # of them owns it, so "package missing" can only ever be reported per package.
+      add_custom_target(zen_redist_staging ALL
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}"
+        COMMENT "Staging DirectX runtime DLLs next to the binaries")
+      add_dependencies(zen_core zen_redist_staging)
+
       # Agility SDK: the newer d3d12.h must win over the Windows SDK's copy, and the
       # matching D3D12Core.dll has to sit beside the executables. Without both, the
       # D3D12_OPTIONS16 query below silently answers from the inbox runtime.
@@ -156,7 +166,7 @@ if(ZEN_BUILD_D3D12)
         if(NOT EXISTS "${ZEN_DXC_NUGET}/dxcompiler.dll")
           set(ZEN_DXC_NUGET "")
         endif()
-        add_custom_target(zen_agility_redist ALL
+        add_custom_command(TARGET zen_redist_staging POST_BUILD
           COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                   "${ZEN_AGILITY_BIN}/D3D12Core.dll"
                   "${CMAKE_BINARY_DIR}/D3D12Core.dll"
@@ -166,39 +176,71 @@ if(ZEN_BUILD_D3D12)
           COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                   "${ZEN_AGILITY_BIN}/D3D12StateObjectCompiler.dll"
                   "${CMAKE_BINARY_DIR}/D3D12StateObjectCompiler.dll"
-          COMMENT "Staging Agility runtime DLLs (D3D12Core, SDKLayers, StateObjectCompiler) next to the binaries")
+          COMMENT "  Agility runtime (D3D12Core, SDKLayers, StateObjectCompiler)")
         if(ZEN_DXC_NUGET)
-          add_custom_command(TARGET zen_agility_redist POST_BUILD
+          add_custom_command(TARGET zen_redist_staging POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                     "${ZEN_DXC_NUGET}/dxcompiler.dll"
                     "${CMAKE_BINARY_DIR}/dxcompiler.dll"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                     "${ZEN_DXC_NUGET}/dxil.dll"
                     "${CMAKE_BINARY_DIR}/dxil.dll"
-            COMMENT "  also dxcompiler.dll + dxil.dll from the DXC redistributable")
+            COMMENT "  dxcompiler.dll + dxil.dll (DXC redistributable)")
         endif()
-        # DirectStorage: stage its runtime DLLs the same way, when the package is present.
-        set(ZEN_DSTORAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../directstorage/native/bin/x64")
-        if(NOT EXISTS "${ZEN_DSTORAGE_DIR}/dstorage.dll")
-          set(ZEN_DSTORAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../directstorage/native/bin/x64")
-        endif()
-        if(EXISTS "${ZEN_DSTORAGE_DIR}/dstorage.dll")
-          add_custom_command(TARGET zen_agility_redist POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "${ZEN_DSTORAGE_DIR}/dstorage.dll"
-                    "${CMAKE_BINARY_DIR}/dstorage.dll"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "${ZEN_DSTORAGE_DIR}/dstoragecore.dll"
-                    "${CMAKE_BINARY_DIR}/dstoragecore.dll"
-            COMMENT "  also dstorage.dll + dstoragecore.dll (DirectStorage)")
-        else()
-          message(STATUS "DirectStorage package not found next to the build tree; staging skipped")
-        endif()
-        add_dependencies(zen_core zen_agility_redist)
         message(STATUS "DirectX Agility SDK enabled from ${ZEN_D3D12_AGILITY_DIR}")
       else()
         message(WARNING "Agility SDK not found: falling back to the inbox D3D12 runtime, "
                         "GPU upload heaps will report unsupported")
+      endif()
+
+      # DirectStorage staging: independent of the Agility package, because the two are
+      # separate downloads and a build with one but not the other is normal. The package
+      # only exists in a NuGet layout, so its location is a cache variable instead of a
+      # fixed guess under the source tree (the two legacy relative paths are still probed
+      # when none is given). Either the package root or its bin/x64 directory is accepted.
+      set(ZEN_DSTORAGE_DIR "" CACHE PATH
+          "DirectStorage native package root, or its bin/x64 directory (empty probes ../directstorage)")
+      set(ZEN_DSTORAGE_BIN "")
+      if(ZEN_DSTORAGE_DIR)
+        if(EXISTS "${ZEN_DSTORAGE_DIR}/dstorage.dll")
+          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}")
+        elseif(EXISTS "${ZEN_DSTORAGE_DIR}/bin/x64/dstorage.dll")
+          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/bin/x64")
+        else()
+          message(WARNING "ZEN_DSTORAGE_DIR='${ZEN_DSTORAGE_DIR}' holds no dstorage.dll "
+                          "(looked there and in bin/x64); staging skipped")
+        endif()
+      else()
+        foreach(zen_ds_probe
+                "${CMAKE_CURRENT_SOURCE_DIR}/../directstorage/native/bin/x64"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../directstorage/native/bin/x64")
+          if(NOT ZEN_DSTORAGE_BIN AND EXISTS "${zen_ds_probe}/dstorage.dll")
+            set(ZEN_DSTORAGE_BIN "${zen_ds_probe}")
+          endif()
+        endforeach()
+      endif()
+      if(ZEN_DSTORAGE_BIN)
+        # dstorage.dll is the API surface and dstoragecore.dll the implementation: the
+        # loader resolves the second one from beside the first, so a build that ships
+        # only dstorage.dll fails at the first DStorageGetFactory call with a loader
+        # error rather than a missing entry point. Older packages shipped just
+        # dstorage.dll, so the second copy is conditional on it existing.
+        add_custom_command(TARGET zen_redist_staging POST_BUILD
+          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                  "${ZEN_DSTORAGE_BIN}/dstorage.dll"
+                  "${CMAKE_BINARY_DIR}/dstorage.dll"
+          COMMENT "  dstorage.dll (DirectStorage)")
+        if(EXISTS "${ZEN_DSTORAGE_BIN}/dstoragecore.dll")
+          add_custom_command(TARGET zen_redist_staging POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${ZEN_DSTORAGE_BIN}/dstoragecore.dll"
+                    "${CMAKE_BINARY_DIR}/dstoragecore.dll"
+            COMMENT "  dstoragecore.dll (DirectStorage)")
+        endif()
+        message(STATUS "DirectStorage runtime staged from ${ZEN_DSTORAGE_BIN}")
+      else()
+        message(STATUS "DirectStorage package not found; staging skipped "
+                       "(pass -DZEN_DSTORAGE_DIR=<package root or bin/x64>)")
       endif()
       target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)
       # Version: read D3D12Core.dll's file version to explain an Agility SDK mismatch
