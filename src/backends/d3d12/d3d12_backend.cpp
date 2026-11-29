@@ -513,7 +513,7 @@ struct State {
     bool prefill_host_valid{true};
     // Per-stage GPU time inside the merged prefill submission (TRACE=1 only): the layer
     // bracket said how long a layer took, not where the time went.
-    std::uint64_t stage_us[12]{};
+    std::uint64_t stage_us[10]{};
     std::uint64_t stage_layers{};
     ComPtr<ID3D12Resource> front_tab;
     void* front_tab_cpu{};
@@ -1384,15 +1384,15 @@ void print_trace_report() {
         }
     }
     if (s.trace && s.ts_read) {
-        // gate and up share one dispatch in ffn_prefill_record_locked(), so there is no
-        // separate up interval to measure: the pair is one row instead of a real gate
-        // followed by a ~0 us "up" that only reflected adjacent stamps.
-        static const char* const kStage[11] = {"attn-norm",  "qkv-gemm", "qk-norm",
-                                               "rope",       "kv-append", "flash",
-                                               "ffn-pre",    "ffn-gate+up", "ffn-silu",
-                                               "ffn-down",   "ffn-addn"};
+        // Rows exist only where a boundary separates real work. gate/up share one
+        // dispatch, and the attn-norm/qkv-gemm pair is one marker interval (see the
+        // comment at the accumulation site), so both are single rows.
+        static const char* const kStage[10] = {"attn-norm+qkv", "qk-norm", "rope",
+                                               "kv-append",    "flash",   "ffn-pre",
+                                               "ffn-gate+up",  "ffn-silu", "ffn-down",
+                                               "ffn-addn"};
         std::uint64_t tot = 0;
-        for (int i = 0; i < 11; ++i) tot += s.stage_us[i];
+        for (int i = 0; i < 10; ++i) tot += s.stage_us[i];
         // These deltas are accumulated only by the merged prefill layer submission
         // (slots 0, 100..111). Decode stamps a different range, so nothing here is
         // decode time - the table used to be printed under the decode heading, where
@@ -1400,7 +1400,7 @@ void print_trace_report() {
         std::printf("     prefill layer stages        us/layer    share  (layers=%llu)",
                     (unsigned long long)s.stage_layers);
         std::cout << std::endl;
-        for (int i = 0; i < 11; ++i) {
+        for (int i = 0; i < 10; ++i) {
             const double per = static_cast<double>(s.stage_us[i]) /
                                static_cast<double>(s.stage_layers);
             const double share = tot ? 100.0 * static_cast<double>(s.stage_us[i]) /
@@ -5440,45 +5440,34 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
 
     // Split the layer bracket into its stages. A layer with an unstamped or out-of-order
     // boundary is skipped whole instead of being reported as a bogus delta.
-    static const bool stage_dbg = std::getenv("ZEN_D3D12_STAGE_DEBUG") != nullptr;
     if (s.trace && s.ts_read) {
         std::uint64_t* st = nullptr;
         const D3D12_RANGE range{0, 109 * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
             // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
-            // the earlier slots keep their published meaning. The attn-norm and qkv-gemm
-            // rows are NOT trustworthy: the same ~82 us is split between them differently
-            // from run to run. Both 3.1/78.5 us and 77.9/4.4 us have been observed, with
-            // ZEN_D3D12_LAYERSTAMPS on and off, and a debug dump of the raw boundaries
-            // shows slots 100 and 101 adjacent in the GPU timeline itself - so the cause
-            // is not the layer brackets and is not this table's arithmetic. Cause not yet
-            // identified; read those two rows as one ~82 us block until it is.
-            // Slot 106 (the post-gate stamp) is deliberately absent: gate and up are one
-            // dispatch, so its interval belongs to ffn-gate+up (105 -> 107).
-            static const int kSlot[12] = {0,   100, 101, 102, 103, 111,
-                                          104, 105, 107, 108, 109, 110};
-            std::uint64_t b[12];
-            for (int i = 0; i < 12; ++i) b[i] = st[kSlot[i]];
+            // the earlier slots keep their published meaning. Slot 106 is absent because
+            // gate and up are one dispatch. Slots 100 and 101 are one marker interval,
+            // not two kernel times: probes read 100->101 as 1.2-6.4 us while an adjacent
+            // stamp sat 0.2-0.8 us behind it, with both values advancing every layer, so
+            // the pair reflects EndQuery's issue ordering rather than dispatch retirement.
+            static const int kSlot[11] = {0, 101, 102, 103, 111, 104, 105, 107, 108, 109, 110};
+            std::uint64_t b[11];
+            for (int i = 0; i < 11; ++i) b[i] = st[kSlot[i]];
             bool ordered = true;
-            for (int i = 0; i < 12; ++i) ordered = ordered && b[i] != 0;
-            for (int i = 0; ordered && i < 11; ++i) ordered = b[i + 1] > b[i];
-            if (stage_dbg && s.stage_layers < 3) {
-                std::printf("[stage] ordered=%d b=", ordered ? 1 : 0);
-                for (int i = 0; i < 12; ++i) std::printf("%llu ", (unsigned long long)b[i]);
-                std::cout << std::endl;
-            }
+            for (int i = 0; i < 11; ++i) ordered = ordered && b[i] != 0;
+            for (int i = 0; ordered && i < 10; ++i) ordered = b[i + 1] > b[i];
             if (ordered) {
                 std::uint64_t layer_us = 0;
-                for (int i = 0; i < 11; ++i) {
+                for (int i = 0; i < 10; ++i) {
                     const std::uint64_t stage_us = static_cast<std::uint64_t>(
                         static_cast<double>(b[i + 1] - b[i]) * 1000000.0 /
                         static_cast<double>(s.ts_freq));
                     s.stage_us[i] += stage_us;
                     layer_us += stage_us;
                 }
-                // The twelve stage deltas tile exactly the interval the layer's
-                // submission covered, so this counts each GPU microsecond once -- which
-                // gpu_us cannot promise, since more than one bracket feeds it.
+                // The stage deltas tile exactly the interval the layer's submission
+                // covered, so this counts each GPU microsecond once -- which gpu_us
+                // cannot promise, since more than one bracket feeds it.
                 s.stats.stamped_us += layer_us;
                 ++s.stage_layers;
             }
