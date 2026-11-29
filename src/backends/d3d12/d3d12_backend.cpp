@@ -304,6 +304,11 @@ struct State {
     long device_hr{};
     AdapterInfo adapter{};
     Stats stats{};
+    // The adapter as IDXGIAdapter3, which is the only interface that reports the
+    // local-memory budget (DXGI 1.4). Held so residency decisions re-read the budget
+    // while the process runs instead of trusting the heap size measured once.
+    ComPtr<IDXGIAdapter3> adapter3;
+    int budget_band{-1};  // tenths of the budget already printed
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -1031,6 +1036,57 @@ D3D12_RESOURCE_STATES upload_heap_state() {
     return g_gpu_upload_heap ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_GENERIC_READ;
 }
 
+// --- Local-memory budget ------------------------------------------------------------
+// dedicated_vram is the size of the heap and says nothing about how much of it this
+// process may commit right now. DXGI lowers the local budget whenever another
+// application, the desktop compositor or a driver reservation holds memory on the same
+// adapter, so a model admitted against the heap size alone can land in VRAM that has
+// already been promised elsewhere. The driver answers by demoting or paging those
+// buffers mid-token: slower than never uploading them, and invisible in the results
+// because the work still completes.
+//
+// Both residency decisions therefore take the smaller of the heap fraction this backend
+// has always used and DXGI's live local budget. The query runs on demand rather than
+// behind a refresh interval: it is a few microseconds against a load that spends 325 ms
+// uploading 1.3 GB, and "what may we commit right now" is only useful fresh.
+std::uint64_t residency_budget(State& s) {
+    if (s.adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(s.adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+            s.adapter.local_budget = info.Budget;
+            s.adapter.local_usage = info.CurrentUsage;
+        }
+    }
+    const std::uint64_t heap = s.adapter.dedicated_vram
+        ? s.adapter.dedicated_vram / 100 * kVRAMBudgetPercent : 0;
+    const std::uint64_t live = s.adapter.local_budget
+        ? s.adapter.local_budget / 100 * kVRAMBudgetPercent : 0;
+    if (!heap) return live;
+    if (!live) return heap;
+    return std::min(heap, live);
+}
+
+// Reports the model's share of the budget once per tenth crossed. A print per weight
+// tensor would be ~110 lines per load for Q8_0 Llama-3.2-1B, and coarser bands than a
+// tenth say nothing about a model that occupies 11% of the budget; tenths show the
+// residency growing without burying the rest of the log.
+void note_residency(State& s) {
+    const std::uint64_t budget = residency_budget(s);
+    if (!budget) return;
+    const int band = static_cast<int>((s.weight_bytes * 10) / budget);
+    if (band == s.budget_band) return;
+    s.budget_band = band;
+    std::printf("[d3d12] vram model=%llu MB (%llu%% of budget) budget=%llu MB "
+                "local_budget=%llu MB in_use=%llu MB heap=%llu MB\n",
+                static_cast<unsigned long long>(s.weight_bytes >> 20),
+                static_cast<unsigned long long>((s.weight_bytes * 100) / budget),
+                static_cast<unsigned long long>(budget >> 20),
+                static_cast<unsigned long long>(s.adapter.local_budget >> 20),
+                static_cast<unsigned long long>(s.adapter.local_usage >> 20),
+                static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20));
+    std::fflush(stdout);
+}
+
 // Names the DRED breadcrumb operations, so the faulting dispatch is identified
 // instead of inferred. Only the ops this backend records are spelled out; the
 // rest fall back to the numeric enum so nothing is silently mislabelled.
@@ -1731,7 +1787,24 @@ bool init_locked(State& s) {
                 s.adapter.dedicated_vram = desc.DedicatedVideoMemory;
                 s.adapter.shared_memory = desc.SharedSystemMemory;
             }
+            // The heap size above is a ceiling, not a promise: DXGI 1.4 reports what
+            // this process may actually commit from the local segment right now, and
+            // another game or the desktop compositor holding VRAM lowers it below the
+            // heap size. Keep the interface; residency_budget reads it on demand.
+            adapter.As(&s.adapter3);
         }
+    }
+    // One line so a log can explain the residency decisions that follow, and so a user
+    // whose VRAM is half taken can see why the model stayed smaller than it could be.
+    if (s.adapter.dedicated_vram || s.adapter.local_budget) {
+        const std::uint64_t budget = residency_budget(s);
+        std::printf("[d3d12] vram heap=%llu MB local_budget=%llu MB in_use=%llu MB "
+                    "residency_budget=%llu MB\n",
+                    static_cast<unsigned long long>(s.adapter.dedicated_vram >> 20),
+                    static_cast<unsigned long long>(s.adapter.local_budget >> 20),
+                    static_cast<unsigned long long>(s.adapter.local_usage >> 20),
+                    static_cast<unsigned long long>(budget >> 20));
+        std::fflush(stdout);
     }
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -2353,19 +2426,25 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
         static_cast<std::uint64_t>(rows) * blocks_per_row * kElemsPerBlock;
     const std::uint64_t scale_bytes = static_cast<std::uint64_t>(rows) * blocks_per_row * sizeof(float);
 
-    if (s.adapter.dedicated_vram) {
-        const std::uint64_t budget = s.adapter.dedicated_vram / 100 * kVRAMBudgetPercent;
+    // The budget is the live local one (see residency_budget), not 80% of the heap: on
+    // a machine where another application already holds VRAM, admitting up to the heap
+    // size would put these buffers in memory the driver then has to page out.
+    if (const std::uint64_t budget = residency_budget(s)) {
         if (s.weight_bytes + quant_bytes + scale_bytes > budget) {
             if (s.trace) {
-                std::printf("[d3d12] residency CLEAR: weight_bytes=%llu need=%llu budget=%llu "
-                            "entries=%zu\n",
-                            static_cast<unsigned long long>(s.weight_bytes),
-                            static_cast<unsigned long long>(quant_bytes + scale_bytes),
-                            static_cast<unsigned long long>(budget), s.weights.size());
+                std::printf("[d3d12] residency CLEAR: model=%llu MB need=%llu MB budget=%llu MB "
+                            "(local_budget=%llu MB in_use=%llu MB) entries=%zu\n",
+                            static_cast<unsigned long long>(s.weight_bytes >> 20),
+                            static_cast<unsigned long long>((quant_bytes + scale_bytes) >> 20),
+                            static_cast<unsigned long long>(budget >> 20),
+                            static_cast<unsigned long long>(s.adapter.local_budget >> 20),
+                            static_cast<unsigned long long>(s.adapter.local_usage >> 20),
+                            s.weights.size());
                 std::fflush(stdout);
             }
             s.weights.clear();
             s.weight_bytes = 0;
+            s.budget_band = -1;  // log the regrowth after an eviction
         }
         if (quant_bytes + scale_bytes > budget) {
             return false;
@@ -2454,6 +2533,7 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
                                                               transfer_start)
             .count());
     s.weight_bytes += needed;
+    note_residency(s);
     s.stats.upload_bytes += needed;
     s.stats.upload_us += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
@@ -2511,10 +2591,13 @@ WeightEntry* lookup_kquant_weights(State& s, const std::uint8_t* weights,
     const std::size_t block_elems = (kind == 1u) ? 128u : 256u;
     const std::size_t block_bytes = (kind == 1u) ? 24u : ((kind == 6u) ? 216u : ((kind == 5u) ? 176u : 144u));
     const std::size_t bytes = rows * (columns / block_elems) * block_bytes;
-    if (s.adapter.dedicated_vram) {
-        const std::uint64_t budget = s.adapter.dedicated_vram / 100 * kVRAMBudgetPercent;
+    if (const std::uint64_t budget = residency_budget(s)) {
         if (bytes > budget) return nullptr;
-        if (s.weight_bytes > budget - bytes) { s.weights.clear(); s.weight_bytes = 0; }
+        if (s.weight_bytes > budget - bytes) {
+            s.weights.clear();
+            s.weight_bytes = 0;
+            s.budget_band = -1;  // log the regrowth after an eviction
+        }
     }
     WeightEntry entry;
     entry.quants = create_buffer(s.device.Get(), bytes, D3D12_HEAP_TYPE_DEFAULT,
@@ -2549,7 +2632,8 @@ WeightEntry* lookup_kquant_weights(State& s, const std::uint8_t* weights,
     s.list->ResourceBarrier(1, &barrier);
     if (FAILED(s.list->Close()) || !execute_and_wait(s)) return nullptr;
     entry.rows=rows; entry.columns=columns; entry.kind=kind;
-    s.weight_bytes += bytes; s.stats.weight_bytes = s.weight_bytes; s.stats.upload_bytes += bytes;
+    s.weight_bytes += bytes; note_residency(s);
+    s.stats.weight_bytes = s.weight_bytes; s.stats.upload_bytes += bytes;
     auto& slot=s.weights[weights]; slot=std::move(entry);
     return &slot;
 }
@@ -2624,6 +2708,13 @@ FusedMat* ensure_fused_mat(
     const std::uint64_t scale_offset = (qbytes + 255u) & ~static_cast<std::uint64_t>(255u);
     const std::uint64_t total = scale_offset + scale_bytes;
 
+    // A merged matrix is VRAM residency like any other, and it is built on the hot path
+    // where a paging stall would be paid by every later token, so it takes the same
+    // budget rule. Returning null sends the caller back to the per-op weights.
+    if (const std::uint64_t budget = residency_budget(s)) {
+        if (s.weight_bytes + total > budget) return nullptr;
+    }
+
     FusedMat mk;
     mk.rows = rows;
     mk.cols = columns;
@@ -2672,6 +2763,7 @@ FusedMat* ensure_fused_mat(
     if (!wait_gpu(s)) return nullptr;
 
     s.weight_bytes += total;
+    note_residency(s);
     s.stats.weight_bytes = s.weight_bytes;
     auto& slot = cache[key];
     slot = std::move(mk);

@@ -17,6 +17,17 @@ struct AdapterInfo {
     // only reliable in-process evidence that it is live.
     bool gpu_upload_heap_supported{};
     unsigned agility_sdk_version{};  // from the exported D3D12SDKVersion, 0 if inbox
+    // DXGI's own accounting for the LOCAL segment group, from
+    // IDXGIAdapter3::QueryVideoMemoryInfo, refreshed as weights are uploaded.
+    // dedicated_vram is the size of the heap; `local_budget` is what the OS will
+    // currently let this process commit from it, which is lower whenever another
+    // application, the compositor or a driver reservation is holding memory on the
+    // same adapter. `local_usage` is what this process already has there. Residency
+    // is decided against the budget, never against the heap size alone: a model
+    // admitted into memory something else is using gets its buffers demoted or paged
+    // mid-token, which is slower than not uploading them and does not fail.
+    std::uint64_t local_budget{};  // bytes, 0 when the query is unavailable
+    std::uint64_t local_usage{};   // bytes this process currently holds locally
 };
 
 struct Stats {
