@@ -198,11 +198,13 @@ if(ZEN_BUILD_D3D12)
       # fixed guess under the source tree (the two legacy relative paths are still probed
       # when none is given). Either the package root or its bin/x64 directory is accepted.
       set(ZEN_DSTORAGE_DIR "" CACHE PATH
-          "DirectStorage native package root, or its bin/x64 directory (empty probes ../directstorage)")
+          "DirectStorage package root (native/bin/x64), that bin/x64 directory, or a bare dstorage.dll directory (empty probes ../directstorage)")
       set(ZEN_DSTORAGE_BIN "")
       if(ZEN_DSTORAGE_DIR)
         if(EXISTS "${ZEN_DSTORAGE_DIR}/dstorage.dll")
           set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}")
+        elseif(EXISTS "${ZEN_DSTORAGE_DIR}/native/bin/x64/dstorage.dll")
+          set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/native/bin/x64")
         elseif(EXISTS "${ZEN_DSTORAGE_DIR}/bin/x64/dstorage.dll")
           set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/bin/x64")
         else()
