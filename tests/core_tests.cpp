@@ -10,11 +10,15 @@
 #include "zen/chat_template.h"
 #include "zen/openai_server.h"
 #include "data/fp16_reference_corpus.h"
+#if defined(ZEN_HAS_D3D12)
+#include "zen/d3d12_backend.h"
+#endif
 #include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -25,7 +29,81 @@
 #include <stdexcept>
 #include <vector>
 static int failures=0;
+static bool int8_route_seen=false;
+static std::size_t int8_model_passes=0,int8_fallback_passes=0;
 #define CHECK(x) do{if(!(x)){std::cerr<<"FAIL line "<<__LINE__<<": " #x "\n";++failures;}}while(0)
+// ---- Quant-GEMM tolerance when the device kernel is the one running ----------------
+// Under a selected D3D12 backend, quant::gemm returns from d3d12::gemm_q8_0 for Q8_0
+// before it can reach any CPU kernel. That kernel keeps the weights in raw Q8_0 but
+// quantises the ACTIVATIONS to int8, one scale per 32 values (amax/127), so its output
+// is not the double reference and never was meant to be: at cols=8192 the sweep
+// measured 8.05 against a result-relative bound of 0.34 while the kernel did exactly
+// what it is designed to do.
+//
+// The gate is therefore the kernel's own arithmetic rather than a bound on how far it
+// may stray. int8_activation_value() reproduces what the shader should return for one
+// output element (quantise each 32-value block with amax/127 and round, dot the int8
+// weights in double) and the device output has to match it. A worst-case bound cannot
+// do this job: it was 250 where the result was 228, so a dropped 32-value block or a
+// doubled scale - each worth about one block's contribution, ~0.9 here - would land
+// far inside it and pass. int8_activation_tol() survives only as the fallback for an
+// element whose model comparison misses.
+double int8_activation_value(const std::vector<float>& ref,const float* x,
+                             std::size_t cols,std::size_t r,std::size_t t){
+    // Every step below is float, in the shader's order: amax over the block, inv =
+    // 127/amax, v = x*inv, clamp, round half away from zero. Doing any of it in double
+    // moves a value that sits on a .5 boundary to the other side and shifts its int8 by
+    // one step, which is 0.2% of a small result - enough to look like a kernel defect.
+    double sum=0.0;
+    for(std::size_t b=0;b<cols;b+=32){
+        const std::size_t end=std::min(cols,b+32);
+        float amax=0.0f;
+        for(std::size_t c=b;c<end;++c)amax=std::max(amax,std::fabs(x[t*cols+c]));
+        if(!(amax>0.0f))continue;
+        const float inv=127.0f/amax;
+        double blk=0.0;
+        for(std::size_t c=b;c<end;++c){
+            const float v=std::max(-127.0f,std::min(127.0f,x[t*cols+c]*inv));
+            const int q=static_cast<int>(v>=0.0f?std::floor(v+0.5f):std::ceil(v-0.5f));
+            blk+=double(ref[r*cols+c])*q;
+        }
+        sum+=double(amax/127.0f)*blk;
+    }
+    return sum;
+}
+// Worst case for one element: half an activation step (amax/254, round-to-nearest)
+// times that block's sum|w|. Fallback only - never the primary gate.
+double int8_activation_tol(const std::vector<float>& ref,const float* x,
+                           std::size_t cols,std::size_t r,std::size_t t){
+    double tol=0.0;
+    for(std::size_t b=0;b<cols;b+=32){
+        const std::size_t end=std::min(cols,b+32);
+        double amax=0.0,wabs=0.0;
+        for(std::size_t c=b;c<end;++c){
+            amax=std::max(amax,std::fabs(double(x[t*cols+c])));
+            wabs+=std::fabs(double(ref[r*cols+c]));
+        }
+        tol+=(amax/254.0)*wabs;
+    }
+    return tol;
+}
+// True only when the Q8_0 GEMM really takes an int8 device path. enabled() reports the
+// opt-in flag alone and stays true when the device never opened, so the adapter has to
+// exist as well; it opens lazily inside the first gemm, which is why callers ask after
+// the call and not before. A CPU run, or ZEN_D3D12_GEMM_I8=0 without DP4A, keeps the
+// strict bound the CPU and fp32-device kernels are entitled to.
+bool device_int8_gemm_route(){
+#if defined(ZEN_HAS_D3D12)
+    if(!zen::d3d12::enabled()||!zen::d3d12::info())return false;
+    const char* i8=std::getenv("ZEN_D3D12_GEMM_I8");
+    const char* dp4a=std::getenv("ZEN_D3D12_DP4A");
+    if(i8&&i8[0]=='0'&&!(dp4a&&dp4a[0]=='1'))return false;
+    int8_route_seen=true;
+    return true;
+#else
+    return false;
+#endif
+}
 int main(){
     using namespace zen;
     CHECK(model::identify_architecture("llama")==model::Architecture::llama);
@@ -361,10 +439,24 @@ int main(){
             auto run_and_check=[&](unsigned workers){
                 std::vector<float> out(T*rows,0.0f);
                 CHECK(quant::gemm(*q8fmt,packed.data(),xin.data(),out.data(),T,rows,cols,1.0f,workers));
+                // Asked after the call: the device is opened lazily inside gemm.
+                const bool i8=device_int8_gemm_route();
                 for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
                     double expect=0;for(std::size_t c=0;c<cols;++c)expect+=double(ref[r*cols+c])*xin[t*cols+c];
                     const float got=out[t*rows+r];
-                    CHECK(std::abs(got-static_cast<float>(expect))<=1.0e-3f*std::max(1.0f,std::abs(static_cast<float>(expect))));
+                    bool ok=std::abs(got-static_cast<float>(expect))<=1.0e-3*std::max(1.0,std::abs(expect));
+                    if(!ok&&i8){
+                        // Match what the int8 kernel should return, not a bound on it.
+                        const double model=int8_activation_value(ref,xin.data(),cols,r,t);
+                        ok=std::abs(double(got)-model)<=1.0e-3*std::max(1.0,std::abs(model));
+                        if(ok)++int8_model_passes;
+                        // The bound may only stand in where the model does not apply: a row whose
+                        // length is not a whole number of 32-value blocks. Anywhere else a model
+                        // mismatch is a defect, and the bound (250 against a result of 228) would
+                        // swallow exactly the dropped block the model exists to catch.
+                        else if(cols%32!=0&&std::abs(double(got)-expect)<=int8_activation_tol(ref,xin.data(),cols,r,t)){ok=true;++int8_fallback_passes;}
+                    }
+                    CHECK(ok);
                 }
             };
             run_and_check(1);run_and_check(4);
@@ -426,10 +518,29 @@ int main(){
                 for(const unsigned workers:{1u,4u}){
                     std::vector<float> out(T*rows,0.0f);
                     CHECK(quant::gemm(*q8fmt,packed.data(),xin.data(),out.data(),T,rows,cols,1.0f,workers));
+                    const bool i8=device_int8_gemm_route();   // the device opens lazily inside gemm
                     double maxerr=0;std::size_t wt=0,wr=0;
                     for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){double e=std::abs(double(out[t*rows+r])-expect[t*rows+r]);if(e>maxerr){maxerr=e;wt=t;wr=r;}}
-                    const double tol=1.5e-3*std::max(1.0,std::abs(expect[wt*rows+wr]));
-                    if(maxerr>tol){std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" maxerr="<<maxerr<<" tol="<<tol<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;}
+                    // An exact kernel served this shape when the reference already agrees: the
+                    // CPU path, or a device call it declined (rows < the 128-row tile does that).
+                    // Those must clear the strict bound; only a genuinely int8 result gets the
+                    // model gate, so the model is never asked to explain an exact kernel.
+                    const double exact_tol=1.5e-3*std::max(1.0,std::abs(expect[wt*rows+wr]));
+                    if(maxerr<=exact_tol){}
+                    else if(i8){
+                        // The checked element is the one furthest from the exact reference, so
+                        // the model comparison lands where the kernel deviates most.
+                        const double got=double(out[wt*rows+wr]);
+                        const double model=int8_activation_value(ref,xin.data(),cols,wr,wt);
+                        const double model_tol=1.0e-3*std::max(1.0,std::abs(model));
+                        if(std::abs(got-model)<=model_tol){++int8_model_passes;}
+                        else if(cols%32!=0&&maxerr<=int8_activation_tol(ref,xin.data(),cols,wr,wt)){++int8_fallback_passes;}
+                        else{
+                            std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" modelerr="<<std::abs(got-model)<<" model_tol="<<model_tol<<" exacterr="<<maxerr<<" model="<<model<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;
+                        }
+                    }else{
+                        std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" maxerr="<<maxerr<<" tol="<<exact_tol<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;
+                    }
                 }
 #ifdef ZEN_HAS_AVX2_KERNELS
                 if(zen::cpu_has_avx2_fma()){
@@ -846,6 +957,9 @@ int main(){
         for(std::size_t i=17;i<32;++i)CHECK(out[i]==0.0f);
     }
 
+    if(int8_route_seen)std::cout<<"note: the Q8_0 quant sweeps compared device output against the int8-activation reference "
+        "("<<int8_model_passes<<" elements agreed, "<<int8_fallback_passes<<" needed the worst-case bound fallback); "
+        "ZEN_BACKEND=cpu keeps the exact CPU-kernel bound\n";
     if(failures){std::cerr<<failures<<" test(s) failed\n";return 1;}
     std::cout<<"ZenInfer core tests: PASS\n";return 0;
 }
