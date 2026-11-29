@@ -22,6 +22,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -65,6 +66,7 @@
 #include "flash_attention_cso.h"
 #include "flash_attention_tile_cso.h"
 #include "flash_attention_keys_cso.h"
+#include "flash_attention_keys64_cso.h"
 
 // Query tokens per workgroup of shaders/flash_attention_tile.hlsl, taken from the same
 // header the shader includes, so the dispatch grid and the kernel's block size cannot
@@ -297,11 +299,9 @@ struct State {
     std::mutex mutex;
     bool ready{};
     bool failed{};
-    // HRESULT of the last D3D12CreateDevice attempt, and whether the one-shot
-    // initialization warning has been printed: a failed backend must say so once,
-    // loudly, instead of quietly running the whole model on the CPU.
+    // HRESULT of the last D3D12CreateDevice attempt, so a failed initialization can
+    // name the cause instead of quietly running the whole model on the CPU.
     long device_hr{};
-    bool failure_reported{};
     AdapterInfo adapter{};
     Stats stats{};
 
@@ -348,6 +348,13 @@ struct State {
     std::size_t kv_context{};
     std::size_t kv_heads{};
     std::size_t kv_head_dim{};
+    // The configured shape, packed and published for lock-free reads. The runtime asks
+    // "can device attention run?" per layer per token, and answering it through the
+    // mutex measured ~1% of decode time in queueing behind GPU submissions. The fields
+    // below stay the truth; this word is only a fast, always-current copy: written on a
+    // successful configure, cleared before the buffers are replaced and by every reset.
+    // 0 means "nothing configured". Each field must fit in 21 bits.
+    std::atomic<std::uint64_t> kv_shape{0};
 
     // Resident-prefix record for kv_cache_prefix_resident: per layer, the contiguous
     // position range [first, first + count) known to be resident in that layer's cache
@@ -427,6 +434,9 @@ struct State {
     // Keys-across-lanes prefill attention (shaders/flash_attention_keys.hlsl):
     // one lane owns one key. Optional too; see flash_kernel_pick.
     ComPtr<ID3D12PipelineState> pso_flash_keys;
+    // Same one-lane-per-key design widened to head_dim 64 by giving each 32-lane block
+    // two query heads (shaders/flash_attention_keys64.hlsl). Optional like the rest.
+    ComPtr<ID3D12PipelineState> pso_flash_keys64;
     // Producer-fused quantize variants (ZEN_D3D12_DP4A_FUSEQ=1): rms/silu/
     // attention dispatches that also write the qact int8/scale streams (u3/u4).
     // Null when the CSO failed to build; the unfused path is then used.
@@ -1293,13 +1303,40 @@ void print_trace_report() {
         std::printf("     idle share of fence time: %.1f%%\n",
                     100.0 * static_cast<double>(tot_idle) / static_cast<double>(tot_wait));
     }
+    // Only components that submit one list per op have a bracket covering the whole
+    // submission; on those, dev vs wait IS kernel vs queue round trip. Fused
+    // components bracket part of a longer list, so their dev is a lower bound and
+    // they are deliberately left out of this line.
+    {
+        std::uint64_t per_op_dev = 0, per_op_wait = 0, per_op_subs = 0;
+        for (int i = 0; i < static_cast<int>(Comp::Count); ++i) {
+            const auto& e = s.comp_stats[i];
+            if (!e.submits || e.ops != e.submits) continue;
+            per_op_dev += e.dev_us;
+            per_op_wait += e.wait_us;
+            per_op_subs += e.submits;
+        }
+        if (per_op_subs) {
+            const double subs = static_cast<double>(per_op_subs);
+            const double kernel = static_cast<double>(per_op_dev) / subs;
+            const double fence = static_cast<double>(per_op_wait) / subs;
+            std::printf("     per-op submit:  kernel %.1f us, fence %.1f us, overhead %.1f us "
+                        "(%.0f%%)\n",
+                        kernel, fence, fence - kernel,
+                        fence > 0.0 ? 100.0 * (fence - kernel) / fence : 0.0);
+        }
+    }
     if (s.trace && s.ts_read) {
         static const char* const kStage[12] = {"attn-norm", "qkv-gemm", "qk-norm",   "rope",
                                                "kv-append", "flash",    "ffn-pre",   "ffn-gate",
                                                "ffn-up",    "ffn-silu", "ffn-down",  "ffn-addn"};
         std::uint64_t tot = 0;
         for (int i = 0; i < 12; ++i) tot += s.stage_us[i];
-        std::printf("     prefill stage      us/layer    share  (layers=%llu)",
+        // These deltas are accumulated only by the merged prefill layer submission
+        // (slots 0, 100..111). Decode stamps a different range, so nothing here is
+        // decode time - the table used to be printed under the decode heading, where
+        // its ~1 ms/layer read as a contradiction of the 210 us/layer decode token.
+        std::printf("     prefill layer stages        us/layer    share  (layers=%llu)",
                     (unsigned long long)s.stage_layers);
         std::cout << std::endl;
         for (int i = 0; i < 12; ++i) {
@@ -1314,6 +1351,10 @@ void print_trace_report() {
         std::printf("     %-16s %9.1f", "layer total",
                     static_cast<double>(tot) / static_cast<double>(s.stage_layers));
         std::cout << std::endl;
+        // s.stage_layers counts the layers of the last stamped pass, while the
+        // component wait totals span every submission, so the two are not divided
+        // here: the stage table is GPU time per layer, the component table is the
+        // fence side, and mixing them would invent an overhead figure.
     }
     std::cout.flush();
 }
@@ -1409,6 +1450,10 @@ void accumulate_gpu_us(State& s, std::uint64_t& out, unsigned lo, unsigned hi) {
         return;
     }
     if (stamps[hi] > stamps[lo]) {
+        // `out` only: this bracket is one of several that can cover a given list (the
+        // fused layer path brackets both stages and the whole list), so feeding the
+        // headline counter from here double-counts. stats.gpu_us is filled from the
+        // stage deltas, which tile each layer exactly once.
         out += static_cast<std::uint64_t>(
             static_cast<double>(stamps[hi] - stamps[lo]) * 1000000.0 /
             static_cast<double>(s.ts_freq));
@@ -1539,7 +1584,7 @@ unsigned staged_agility_version() {
     return LOWORD(fixed->dwFileVersionMS);
 }
 
-// Printed once, without the trace flag: a backend that failed to initialize makes every
+// Printed without the trace flag: a backend that failed to initialize makes every
 // prefill and decode step run on the CPU path, which is an order of magnitude slower but
 // otherwise indistinguishable in the output. Measured on an RX 9070 XT, Llama-3.2-1B
 // Q8_0: 4,915 prefill tok/s on the device against 105 tok/s on the CPU path.
@@ -1547,48 +1592,45 @@ void report_init_failure(const State& s) {
     const unsigned exported = agility_version();
     const unsigned staged = staged_agility_version();
     std::fprintf(stderr,
-                 "[d3d12] ================= D3D12 BACKEND UNAVAILABLE =================\n"
-                 "[d3d12] Running EVERY prefill and decode step on the CPU path (measured\n"
-                 "[d3d12] 4,915 -> 105 prefill tok/s on Llama-3.2-1B Q8_0, RX 9070 XT).\n"
-                 "[d3d12] Any timing below is a CPU number, not GPU performance.\n");
-    if (s.device_hr) {
-        // The two failures a build or deployment mistake produces, named so the log
-        // does not need a HRESULT lookup: 0x887E0003 is D3D12_ERROR_INVALID_REDIST (a
-        // runtime that is present but not the version the export asks for), 0x887A002D
-        // is DXGI_ERROR_SDK_COMPONENT_MISSING (no Agility runtime found at all).
-        const char* why = static_cast<unsigned long>(s.device_hr) == 0x887E0003ul
-                              ? " (D3D12_ERROR_INVALID_REDIST)"
-                          : static_cast<unsigned long>(s.device_hr) == 0x887A002Dul
-                              ? " (DXGI_ERROR_SDK_COMPONENT_MISSING)"
-                              : "";
-        std::fprintf(stderr, "[d3d12] D3D12CreateDevice failed: hr=0x%08lx%s\n",
-                     static_cast<unsigned long>(s.device_hr), why);
+                 "[d3d12] ============ D3D12 BACKEND UNAVAILABLE: RUNNING ON CPU ============\n"
+                 "[d3d12] Every prefill and decode step below runs on the CPU path: 4,915 ->\n"
+                 "[d3d12] 105 prefill tok/s on Llama-3.2-1B Q8_0 (RX 9070 XT). Not GPU time.\n");
+    const unsigned long hr = static_cast<unsigned long>(s.device_hr);
+    if (hr) {
+        // Named so the log needs no HRESULT lookup. These two are what a build or
+        // deployment mistake produces: a runtime that is present but not the version
+        // the export asks for, and no runtime found at all.
+        const char* why = "";
+        if (hr == 0x887E0003ul) {
+            why = " (D3D12_ERROR_INVALID_REDIST)";
+        } else if (hr == 0x887A002Dul) {
+            why = " (DXGI_ERROR_SDK_COMPONENT_MISSING)";
+        }
+        std::fprintf(stderr, "[d3d12] D3D12CreateDevice failed: hr=0x%08lx%s\n", hr, why);
     } else {
-        std::fprintf(stderr, "[d3d12] Initialization failed before a device was created.\n");
+        std::fprintf(stderr, "[d3d12] Failed before a device was created.\n");
     }
     std::fprintf(stderr, "[d3d12] This executable exports D3D12SDKVersion=%u (Agility 1.%u).\n",
                  exported, exported);
     if (!staged) {
         std::fprintf(stderr,
-                     "[d3d12] No readable D3D12Core.dll beside the executable: the Agility\n"
-                     "[d3d12] runtime has to be staged in the executable's directory.\n");
+                     "[d3d12] No readable D3D12Core.dll beside it: the Agility runtime must\n"
+                     "[d3d12] be staged in the executable's directory.\n");
     } else if (staged == exported) {
         std::fprintf(stderr,
                      "[d3d12] D3D12Core.dll beside it is 1.%u: versions match, so this is\n"
-                     "[d3d12] not a mismatch (check the adapter and the DEBUG layer).\n",
+                     "[d3d12] not a mismatch (check the adapter and driver instead).\n",
                      staged);
     } else {
         std::fprintf(stderr,
                      "[d3d12] D3D12Core.dll beside it is 1.%u -- MISMATCH: the loader\n"
-                     "[d3d12] rejects a runtime whose version differs from the export.\n"
-                     "[d3d12] Rebuild with -DZEN_D3D12_AGILITY_DIR pointing at the 1.%u\n"
-                     "[d3d12] runtime so its D3D12Core.dll is copied next to the binary.\n",
+                     "[d3d12] rejects a runtime that differs from the export. Rebuild with\n"
+                     "[d3d12] -DZEN_D3D12_AGILITY_DIR pointing at the 1.%u runtime.\n",
                      staged, exported);
     }
     std::fprintf(stderr,
-                 "[d3d12] ZEN_D3D12_TRACE=1 for the full log; ZEN_BACKEND=cpu to accept\n"
-                 "[d3d12] the CPU path without this warning.\n"
-                 "[d3d12] ================================================================\n");
+                 "[d3d12] ZEN_D3D12_TRACE=1 for the full log; ZEN_BACKEND=cpu to opt out.\n"
+                 "[d3d12] ====================================================================\n");
     std::fflush(stderr);
 }
 
@@ -1605,15 +1647,15 @@ bool init_locked(State& s) {
     s.trace = trace_env && trace_env[0] == '1';
 
     // Every way out of this function that leaves the device unusable lands here, so the
-    // warning cannot be skipped by a caller that never checks the return value.
+    // warning cannot be skipped by a caller that never checks the return value. It prints
+    // once per attempt because the entry guard above refuses to run again while s.failed
+    // is set, and shutdown() clears that flag - a later attempt reports for itself.
     auto fail = [&s] {
         s.failed = true;
-        if (!s.failure_reported) {
-            s.failure_reported = true;
-            report_init_failure(s);
-        }
+        report_init_failure(s);
         return false;
     };
+
 
     // Require a genuine 12.1 device: the shaders are SM 6.0 but the feature level
     // is what the caller asked for, and refusing early keeps the failure obvious.
@@ -1784,6 +1826,8 @@ bool init_locked(State& s) {
                                  zen_dx12_shaders::kFlashAttnTileCsoSize);
     s.pso_flash_keys = build_pso(s, zen_dx12_shaders::kFlashAttnKeysCso,
                                  zen_dx12_shaders::kFlashAttnKeysCsoSize);
+    s.pso_flash_keys64 = build_pso(s, zen_dx12_shaders::kFlashAttnKeys64Cso,
+                                   zen_dx12_shaders::kFlashAttnKeys64CsoSize);
     // Producer-fused quantize variants (ZEN_D3D12_DP4A_FUSEQ=1): optional,
     // like the DP4A pair above - a missing CSO just disables the fused path.
     s.pso_rms_fuse = build_pso(s, zen_dx12_shaders::kRmsNormFusedCso,
@@ -2674,10 +2718,39 @@ bool gemv_batch_locked(State& s, const float* x, const GemvTask* tasks, std::siz
         span = (span + tasks[i].rows * sizeof(float) + 255u) & ~static_cast<std::uint64_t>(255u);
     }
 
-    if (!reserve_scratch(s, cols * sizeof(float), span)) {
+    // One input slot per task (256-byte aligned, as a root SRV requires), so a single
+    // submission can run tasks whose input vectors differ. When no task overrides x the
+    // whole batch shares one upload, which is the Q/K/V and gate/up case: paying count
+    // copies of the same vector there is pure waste.
+    std::uint64_t x_offsets[kMaxBatch];
+    std::uint64_t x_span = 0;
+    const std::size_t x_bytes = cols * sizeof(float);
+    bool per_task_x = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        per_task_x = per_task_x || tasks[i].x != nullptr;
+    }
+    if (per_task_x) {
+        for (std::size_t i = 0; i < count; ++i) {
+            x_offsets[i] = x_span;
+            x_span = (x_span + x_bytes + 255u) & ~static_cast<std::uint64_t>(255u);
+        }
+    } else {
+        x_span = (x_bytes + 255u) & ~static_cast<std::uint64_t>(255u);
+        for (std::size_t i = 0; i < count; ++i) {
+            x_offsets[i] = 0;
+        }
+    }
+    if (!reserve_scratch(s, x_span, span)) {
         return false;
     }
-    std::memcpy(s.x_cpu, x, cols * sizeof(float));
+    if (per_task_x) {
+        for (std::size_t i = 0; i < count; ++i) {
+            std::memcpy(static_cast<std::uint8_t*>(s.x_cpu) + x_offsets[i],
+                        tasks[i].x ? tasks[i].x : x, x_bytes);
+        }
+    } else {
+        std::memcpy(static_cast<std::uint8_t*>(s.x_cpu), x, x_bytes);
+    }
 
     auto* params_base = static_cast<std::uint8_t*>(s.params_cpu);
     for (std::size_t i = 0; i < count; ++i) {
@@ -2700,7 +2773,8 @@ bool gemv_batch_locked(State& s, const float* x, const GemvTask* tasks, std::siz
             0, s.params->GetGPUVirtualAddress() + 512 + 256 * i);
         s.list->SetComputeRootShaderResourceView(1, quants[i]->GetGPUVirtualAddress());
         s.list->SetComputeRootShaderResourceView(2, scales[i]);
-        s.list->SetComputeRootShaderResourceView(3, s.xbuf->GetGPUVirtualAddress());
+        s.list->SetComputeRootShaderResourceView(3,
+                                                 s.xbuf->GetGPUVirtualAddress() + x_offsets[i]);
         s.list->SetComputeRootUnorderedAccessView(5, s.ybuf->GetGPUVirtualAddress() + offsets[i]);
         s.list->Dispatch(static_cast<UINT>((tasks[i].rows + kRowsPerGroup - 1) / kRowsPerGroup), 1,
                          1);
@@ -2866,10 +2940,20 @@ bool gemv_locked(State& s, const std::uint8_t* weights, const float* x, float* y
     return true;
 }
 
+// `reps` records the dispatch that many times inside the one timestamp bracket; see
+// gemm_q8_0_timed for why a single dispatch cannot be timed this way. Every production
+// caller keeps the default of one.
 bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, float* output,
-                 std::size_t tokens, std::size_t rows, std::size_t columns) {
+                 std::size_t tokens, std::size_t rows, std::size_t columns,
+                 std::size_t reps = 1, GemmTiming* timing = nullptr) {
     if (columns % kElemsPerBlock != 0) {
         return false;
+    }
+    if (reps == 0) {
+        reps = 1;
+    }
+    if (timing) {
+        *timing = {};
     }
     WeightEntry* entry = lookup_weights(s, weights, rows, columns);
     if (!entry) {
@@ -2993,6 +3077,7 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     // loop differs. Keeping them equal avoids a second dispatch geometry.
     // (v2 uses its own 8-row tiling; dp4a forces v1 tiling.)
     const std::uint32_t rows_per_group = dp4a ? kGemmRowsPerGroup : rpg_v2;
+    for (std::size_t rep = 0; rep < reps; ++rep) {
     if (use_i8) {
         // Integer kernel tile: 128 rows x 64 tokens, 8x4 accumulators per thread.
         constexpr std::uint32_t kRowsPerGroupI8 = 128;
@@ -3009,6 +3094,7 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
         s.list->Dispatch(static_cast<UINT>((rows + 3u) / 4u), static_cast<UINT>((tokens + 3u) / 4u), 1);
     } else {
         s.list->Dispatch(static_cast<std::uint32_t>((rows + rows_per_group - 1) / rows_per_group), 1, 1);
+    }
     }
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
@@ -3063,21 +3149,29 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
         std::uint64_t* stamps = nullptr;
         const D3D12_RANGE stamp_range{0, 3 * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &stamp_range, reinterpret_cast<void**>(&stamps)))) {
+            const double to_us = 1000000.0 / static_cast<double>(s.ts_freq);
             if (stamps[1] > stamps[0]) {
-                s.stats.gpu_us += static_cast<std::uint64_t>(
-                    static_cast<double>(stamps[1] - stamps[0]) * 1000000.0 /
-                    static_cast<double>(s.ts_freq));
+                const double span_us = static_cast<double>(stamps[1] - stamps[0]) * to_us;
+                s.stats.gpu_us += static_cast<std::uint64_t>(span_us);
+                if (timing) {
+                    timing->dispatch_us = span_us / static_cast<double>(reps);
+                    timing->samples = 1;
+                }
             }
             if (stamps[2] > stamps[1]) {
-                s.stats.gpu_copy_us += static_cast<std::uint64_t>(
-                    static_cast<double>(stamps[2] - stamps[1]) * 1000000.0 /
-                    static_cast<double>(s.ts_freq));
+                // One copy follows the whole repetition group, so it is per submission
+                // and is deliberately not divided by reps.
+                const double copy_us = static_cast<double>(stamps[2] - stamps[1]) * to_us;
+                s.stats.gpu_copy_us += static_cast<std::uint64_t>(copy_us);
+                if (timing) {
+                    timing->copy_us = copy_us;
+                }
             }
             const D3D12_RANGE none{0, 0};
             s.ts_read->Unmap(0, &none);
         }
     }
-    ++s.stats.dispatches;
+    s.stats.dispatches += reps;
     return true;
 }
 
@@ -3566,15 +3660,19 @@ bool ensure_flash_scratch(State& s, std::size_t q_bytes, std::size_t out_bytes) 
 //             tree stays inside 32-lane blocks, so it does not care whether the device
 //             runs 32- or 64-lane waves. Requires head_dim exactly 128 (32 float4 lanes
 //             per row) and one workgroup per GQA group, i.e. heads / kv_heads == 4.
+//   Keys64  - shaders/flash_attention_keys64.hlsl: the same one-lane-per-key design
+//             widened to head_dim 64, where a 32-lane block carries two query heads and
+//             a 16-key tile. Same requirement heads / kv_heads == 4.
 //   Tokens8 - shaders/flash_attention_tile.hlsl: kFlashTokensPerWorkgroup query
 //             tokens per wave with the dimensions across the lanes. The general
 //             tiled fallback; the count comes from shaders/flash_attention_common.h.
 //   Legacy  - shaders/flash_attention.hlsl: one wave per (token, head).
-enum class FlashKernel { Legacy, Tokens8, Keys32 };
+enum class FlashKernel { Legacy, Tokens8, Keys32, Keys64 };
 
 inline const char* flash_kernel_name(FlashKernel k) {
     switch (k) {
     case FlashKernel::Keys32: return "keys";
+    case FlashKernel::Keys64: return "keys64";
     case FlashKernel::Tokens8: return "tile";
     default: return "legacy";
     }
@@ -3598,6 +3696,9 @@ inline FlashKernel flash_kernel_pick(const State& s, std::size_t heads,
     }
     if (keys_on && s.pso_flash_keys && head_dim == 128 && (heads / kv_heads) == 4) {
         return FlashKernel::Keys32;
+    }
+    if (keys_on && s.pso_flash_keys64 && head_dim == 64 && (heads / kv_heads) == 4) {
+        return FlashKernel::Keys64;
     }
     return FlashKernel::Tokens8;
 }
@@ -3657,6 +3758,8 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
         flash_pso = s.pso_flash_tile.Get();
     } else if (fk == FlashKernel::Keys32) {
         flash_pso = s.pso_flash_keys.Get();
+    } else if (fk == FlashKernel::Keys64) {
+        flash_pso = s.pso_flash_keys64.Get();
     }
     s.list->SetPipelineState(flash_pso);
     s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress());
@@ -3664,7 +3767,7 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
     s.list->SetComputeRootShaderResourceView(2, s.kcache->GetGPUVirtualAddress());
     s.list->SetComputeRootShaderResourceView(3, s.vcache->GetGPUVirtualAddress());
     s.list->SetComputeRootUnorderedAccessView(5, out_va);
-    if (fk == FlashKernel::Keys32) {
+    if (fk == FlashKernel::Keys32 || fk == FlashKernel::Keys64) {
         // One workgroup per GQA group (4 query heads sharing a KV head) per token.
         s.list->Dispatch(static_cast<uint32_t>(heads / 4), static_cast<uint32_t>(tokens), 1);
     } else {
@@ -4018,6 +4121,14 @@ void shutdown() noexcept {
     if (s.ready) {
         wait_gpu(s);
     }
+    // The lock-free readiness word is the runtime's fast-path view of these buffers.
+    // Clear it before releasing either resource, then clear all shape/residency state
+    // so a later init must configure a fresh cache for its device.
+    s.kv_shape.store(0, std::memory_order_release);
+    s.kcache.Reset();
+    s.vcache.Reset();
+    s.kv_layers = s.kv_context = s.kv_heads = s.kv_head_dim = 0;
+    std::vector<State::KvResidentSpan>().swap(s.kv_resident);
     s.weights.clear();
     s.weight_bytes = 0;
     s.ybuf.Reset();
@@ -4066,6 +4177,7 @@ void shutdown() noexcept {
     s.pso_flash_attn.Reset();
     s.pso_flash_tile.Reset();
     s.pso_flash_keys.Reset();
+    s.pso_flash_keys64.Reset();
     s.fbuf.Reset();
     s.f_cap = 0;
     s.wbuf.Reset();
@@ -4735,6 +4847,50 @@ bool prefill_residual_flush_locked(State& s) {
     return true;
 }
 
+namespace {
+
+// Residency bookkeeping for the device KV cache: which positions each layer holds.
+// It sits above the prefill front because that front writes cache rows itself.
+// Merge [pos, pos + n) into layer `layer`'s resident span. The span always denotes a
+// contiguous range this backend has written; disjoint segments are dropped rather than
+// merged, so the record can only ever under-report, never over-report.
+void kv_resident_merge(State& s, std::size_t layer, std::size_t pos, std::size_t n) {
+    if (layer >= s.kv_resident.size() || n == 0) {
+        return;
+    }
+    State::KvResidentSpan& span = s.kv_resident[layer];
+    if (!span.valid) {
+        span.first = pos;
+        span.count = n;
+        span.valid = true;
+        return;
+    }
+    const std::size_t lo = span.first;
+    const std::size_t hi = span.first + span.count;  // exclusive
+    const std::size_t p_hi = pos + n;                // exclusive
+    if (p_hi < lo || pos > hi) {
+        return;  // disjoint with a gap: keep the existing (under-reporting) span
+    }
+    const std::size_t new_lo = pos < lo ? pos : lo;
+    const std::size_t new_hi = p_hi > hi ? p_hi : hi;
+    span.first = new_lo;
+    span.count = new_hi - new_lo;
+}
+
+// True when layer `layer`'s span covers [first, first + count).
+bool kv_resident_covers(State& s, std::size_t layer, std::size_t first, std::size_t count) {
+    if (layer >= s.kv_resident.size()) {
+        return false;
+    }
+    const State::KvResidentSpan& span = s.kv_resident[layer];
+    if (!span.valid || first < span.first || first - span.first > span.count) {
+        return false;
+    }
+    return count <= span.count - (first - span.first);
+}
+
+}  // namespace
+
 bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weight,
                                std::size_t hidden,
                                const std::uint8_t* q_w, const std::uint8_t* k_w,
@@ -5167,7 +5323,13 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
                                  s.ts_read.Get(), 0);
     }
     s.list->Close();
-    if (!execute_and_wait(s)) return false;
+    // CPU-side cost of one whole prefill layer: submission plus the fence that waits
+    // for it. Compared with the stamped GPU interval below, this is the only way to
+    // tell a slow kernel from a slow submission path.
+    {
+        zen::diag::Scope cpu("prefill.layer.submit", zen::diag::Phase::compute);
+        if (!execute_and_wait(s)) return false;
+    }
 
     // Split the layer bracket into its stages. A layer with an unstamped or out-of-order
     // boundary is skipped whole instead of being reported as a bogus delta.
@@ -5191,11 +5353,18 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
                 std::cout << std::endl;
             }
             if (ordered) {
+                std::uint64_t layer_us = 0;
                 for (int i = 0; i < 12; ++i) {
-                    s.stage_us[i] += static_cast<std::uint64_t>(
+                    const std::uint64_t stage_us = static_cast<std::uint64_t>(
                         static_cast<double>(b[i + 1] - b[i]) * 1000000.0 /
                         static_cast<double>(s.ts_freq));
+                    s.stage_us[i] += stage_us;
+                    layer_us += stage_us;
                 }
+                // The twelve stage deltas tile exactly the interval the layer's
+                // submission covered, so this counts each GPU microsecond once -- which
+                // gpu_us cannot promise, since more than one bracket feeds it.
+                s.stats.stamped_us += layer_us;
                 ++s.stage_layers;
             }
             const D3D12_RANGE none{0, 0};
@@ -5292,6 +5461,12 @@ bool attn_prefill_front(const float* x, const float* norm_weight, std::size_t hi
         ++s.stats.fallbacks;
         return false;
     }
+    // This front writes the layer's prompt keys and values into the device cache from
+    // VRAM, and on that path the runtime skips its own host copies and its own append
+    // call. Claim the positions here, or the residency record starts at the first
+    // decode position: a reused prompt then looks absent from the cache and the caller
+    // re-appends it from a host buffer this path never filled.
+    kv_resident_merge(s, layer, start_pos, tokens);
     return true;
 }
 
@@ -5369,6 +5544,26 @@ bool attn_device(State& s, ComPtr<ID3D12Resource>& buf, std::size_t& cap, std::s
     return true;
 }
 
+// Packing for State::kv_shape. 21 bits per field is far above any real shape
+// (layers < 200, kv_heads <= 8 * 64, head_dim <= 256); the static_asserts keep a
+// future caller from silently truncating into another shape's key.
+static constexpr std::uint64_t kv_shape_word(std::size_t layers, std::size_t kv_heads,
+                                            std::size_t head_dim) noexcept {
+    return (std::uint64_t(layers) << 42) | (std::uint64_t(kv_heads) << 21) |
+           std::uint64_t(head_dim);
+}
+static_assert(kv_shape_word((std::size_t(1) << 21) - 1, (std::size_t(1) << 21) - 1,
+                            (std::size_t(1) << 21) - 1) == ((std::uint64_t(1) << 63) - 1),
+              "kv_shape packing would collide");
+
+bool kv_cache_ready(std::size_t layers, std::size_t kv_heads, std::size_t head_dim) noexcept {
+    // Deliberately does not take State::mutex: this runs once per layer per token, and
+    // the mutex is held across GPU submissions. acquire pairs with the release store in
+    // kv_cache_configure, so a true answer also means the buffers it names are published.
+    return state().kv_shape.load(std::memory_order_acquire) ==
+           kv_shape_word(layers, kv_heads, head_dim);
+}
+
 bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_heads,
                         std::size_t head_dim) noexcept {
     const char* trace_env = std::getenv("ZEN_D3D12_TRACE");
@@ -5385,6 +5580,9 @@ bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_
         if (trace) std::printf("[d3d12] kv_cache_configure: FAIL - init_locked\n");
         return false;
     }
+    // Republish even on the already-configured path: it costs one store, and it keeps
+    // the word correct for a caller that rebuilt State (shutdown) or races a reset.
+    s.kv_shape.store(kv_shape_word(layers, kv_heads, head_dim), std::memory_order_release);
     if (s.kcache && s.kv_layers == layers && s.kv_context == context &&
         s.kv_heads == kv_heads && s.kv_head_dim == head_dim) {
         if (trace) std::printf("[d3d12] kv_cache_configure: already configured, returning true\n");
@@ -5392,6 +5590,10 @@ bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_
     }
     const std::size_t bytes = layers * kv_heads * context * head_dim * sizeof(float);
     if (trace) std::printf("[d3d12] kv_cache_configure: allocating %zu bytes\n", bytes);
+    // The buffers are about to be replaced: stop advertising the old shape first, so a
+    // concurrent kv_cache_ready cannot pair a live word with half-freed resources. The
+    // success store below republishes only after both allocations succeed.
+    s.kv_shape.store(0, std::memory_order_release);
     s.kcache.Reset();
     s.vcache.Reset();
     D3D12_HEAP_PROPERTIES heap{};
@@ -5430,6 +5632,7 @@ bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_
     s.kv_context = context;
     s.kv_heads = kv_heads;
     s.kv_head_dim = head_dim;
+    s.kv_shape.store(kv_shape_word(layers, kv_heads, head_dim), std::memory_order_release);
     // Fresh buffers hold nothing: no position can be claimed resident. (The
     // same-shape early return above deliberately KEEPS the existing record - the
     // runtime re-checks the cache on every decode step through
@@ -5443,6 +5646,9 @@ bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_
 void kv_cache_reset() noexcept {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    // Cleared unconditionally: a failed configure can leave the shape fields naming a
+    // buffer that no longer exists, so this must not sit behind the kcache check.
+    s.kv_shape.store(0, std::memory_order_release);
     if (!s.kcache) {
         return;
     }
@@ -5452,48 +5658,6 @@ void kv_cache_reset() noexcept {
     // The buffers are gone; nothing is resident any more.
     s.kv_resident.clear();
 }
-
-namespace {
-
-// Merge [pos, pos + n) into layer `layer`'s resident span. The span always denotes a
-// contiguous range this backend has written; disjoint segments are dropped rather than
-// merged, so the record can only ever under-report, never over-report.
-void kv_resident_merge(State& s, std::size_t layer, std::size_t pos, std::size_t n) {
-    if (layer >= s.kv_resident.size() || n == 0) {
-        return;
-    }
-    State::KvResidentSpan& span = s.kv_resident[layer];
-    if (!span.valid) {
-        span.first = pos;
-        span.count = n;
-        span.valid = true;
-        return;
-    }
-    const std::size_t lo = span.first;
-    const std::size_t hi = span.first + span.count;  // exclusive
-    const std::size_t p_hi = pos + n;                // exclusive
-    if (p_hi < lo || pos > hi) {
-        return;  // disjoint with a gap: keep the existing (under-reporting) span
-    }
-    const std::size_t new_lo = pos < lo ? pos : lo;
-    const std::size_t new_hi = p_hi > hi ? p_hi : hi;
-    span.first = new_lo;
-    span.count = new_hi - new_lo;
-}
-
-// True when layer `layer`'s span covers [first, first + count).
-bool kv_resident_covers(State& s, std::size_t layer, std::size_t first, std::size_t count) {
-    if (layer >= s.kv_resident.size()) {
-        return false;
-    }
-    const State::KvResidentSpan& span = s.kv_resident[layer];
-    if (!span.valid || first < span.first || first - span.first > span.count) {
-        return false;
-    }
-    return count <= span.count - (first - span.first);
-}
-
-}  // namespace
 
 bool kv_cache_prefix_resident(std::size_t first_pos, std::size_t count) noexcept {
     State& s = state();
@@ -5507,6 +5671,28 @@ bool kv_cache_prefix_resident(std::size_t first_pos, std::size_t count) noexcept
     for (std::size_t layer = 0; layer < s.kv_layers; ++layer) {
         if (!kv_resident_covers(s, layer, first_pos, count)) {
             return false;
+        }
+    }
+    return true;
+}
+
+bool kv_cache_truncate(std::size_t length) noexcept {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.ready || s.failed || !s.kcache || s.kv_layers == 0) {
+        return false;
+    }
+    if (s.kv_resident.size() != s.kv_layers) {
+        return false;
+    }
+    for (std::size_t layer = 0; layer < s.kv_layers; ++layer) {
+        State::KvResidentSpan& span = s.kv_resident[layer];
+        if (!span.valid || length <= span.first) {
+            span = {};
+            continue;
+        }
+        if (length - span.first < span.count) {
+            span.count = length - span.first;
         }
     }
     return true;
@@ -6190,6 +6376,35 @@ bool gemm_q8_0(const std::uint8_t* weights, const float* input, float* output, s
         ok = gemm_locked(s, weights, input, output, tokens, rows, columns);
     }
     if (!ok) {
+        ++s.stats.fallbacks;
+        return false;
+    }
+    return true;
+}
+
+bool gemm_q8_0_timed(const std::uint8_t* weights, const float* input, float* output,
+                     std::size_t tokens, std::size_t rows, std::size_t columns,
+                     std::size_t reps, GemmTiming* timing) noexcept {
+    if (timing) {
+        *timing = {};
+    }
+    if (tokens * rows * columns < kMinElements) {
+        return false;
+    }
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s)) {
+        return false;
+    }
+    if (!gemm_opted_in()) {
+        lookup_weights(s, weights, rows, columns);
+        return false;
+    }
+    // Same kernel selection as the non-RT branch of gemm_q8_0, so what is measured here
+    // is what production runs. The opt-in RT variant is not instrumented; its callers
+    // get samples == 0 rather than a number that silently describes another kernel.
+    if (!gemm_locked(s, weights, input, output, tokens, rows, columns,
+                     reps ? reps : 1u, timing)) {
         ++s.stats.fallbacks;
         return false;
     }

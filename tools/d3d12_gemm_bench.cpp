@@ -13,11 +13,23 @@
 //
 // 128 tokens of prefill is 2 * 960M * 128 = 246 GFLOP, so 8000 tok/s means
 // 16 ms, i.e. 15.4 TFLOP/s.
+//
+// Measurement note: a single call is dominated by things that are not the kernel -
+// the host memcpy of x and y, and one queue round trip. Quartering the kernel's
+// dot products used to move a single-call wall time by <10%, which made every
+// tuning experiment unreadable. So the timed loop issues the dispatch REPS times
+// inside one submission/timestamp bracket and divides: the host copy is paid once
+// per REPS dispatches and the GPU never goes idle between them. `--reps` sets it.
+//
+// The timestamp bracket around a *group* of dispatches is the only bracket this
+// tree trusts; the per-dispatch brackets collapse (see the plan's M0 section).
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -51,9 +63,10 @@ void fill_q8(std::vector<std::uint8_t>& w, std::size_t rows, std::size_t cols, s
 int main(int argc, char** argv) {
     const std::size_t tokens = argc > 1 ? static_cast<std::size_t>(std::atoi(argv[1])) : 128;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+    const std::size_t reps = argc > 3 ? static_cast<std::size_t>(std::atoi(argv[3])) : 20;
 
     if (!zen::d3d12::enabled()) {
-        std::printf("SKIP: D3D12 not enabled\n");
+        std::printf("SKIP: D3D12 backend is not selected - set ZEN_BACKEND=d3d12\n");
         return 77;
     }
 
@@ -66,7 +79,8 @@ int main(int argc, char** argv) {
     };
 
     std::mt19937 rng(7);
-    double total_flops = 0.0, total_ms = 0.0, total_kernel_ms = 0.0;
+    double total_flops = 0.0, total_ms = 0.0, total_device_ms = 0.0;
+    unsigned device_samples = 0;
 
     for (const auto& sh : shapes) {
         std::vector<std::uint8_t> w;
@@ -77,52 +91,51 @@ int main(int argc, char** argv) {
         std::vector<float> y(tokens * sh.rows, 0.0f);
 
         // Cold call pays the repack + VRAM upload.
-        const auto cold = Clock::now();
-        const bool ok1 = zen::d3d12::gemm_q8_0(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols);
-        const double cold_ms = ms_since(cold);
-        if (!ok1) {
-            std::printf("%-9s rows=%-5zu cols=%-5zu GPU REJECTED\n", sh.name, sh.rows, sh.cols);
+        if (!zen::d3d12::gemm_q8_0(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols)) {
+            std::printf("%-9s rows=%-5zu cols=%-5zu FAILED (kernel unavailable)\n",
+                        sh.name, sh.rows, sh.cols);
             continue;
         }
 
-        // Wall clock per call includes a synchronous fence wait (~1 ms) and the host
-        // memcpy of x and y, which dwarf the kernel at these sizes: stripping 96% of the
-        // kernel's arithmetic in an ablation moved wall time by 4%. So report the
-        // stamped dispatch time separately and divide that for the real TFLOP/s.
-        const zen::d3d12::Stats s0 = zen::d3d12::stats();
-        double best = 1e9;
+        zen::d3d12::GemmTiming timing{};
+        double best_per_rep = 1e9;
         for (int i = 0; i < iters; ++i) {
             const auto t = Clock::now();
-            if (!zen::d3d12::gemm_q8_0(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols)) {
+            if (!zen::d3d12::gemm_q8_0_timed(w.data(), x.data(), y.data(), tokens, sh.rows, sh.cols,
+                                             reps, &timing)) {
                 std::printf("%-9s failed on iter %d\n", sh.name, i);
                 return 1;
             }
-            const double ms = ms_since(t);
-            best = ms < best ? ms : best;
+            const double per_rep = ms_since(t) / static_cast<double>(reps);
+            best_per_rep = per_rep < best_per_rep ? per_rep : best_per_rep;
         }
 
-        const zen::d3d12::Stats s1 = zen::d3d12::stats();
-        const double kernel_ms = double(s1.gpu_us - s0.gpu_us) / 1000.0 / iters;
-        const double fence_ms = double(s1.wait_us - s0.wait_us) / 1000.0 / iters;
-        const double copy_ms = double(s1.gpu_copy_us - s0.gpu_copy_us) / 1000.0 / iters;
         const double flops = 2.0 * double(tokens) * double(sh.rows) * double(sh.cols);
-        const double tflops = flops / (best / 1000.0) / 1e12;
-        const double ktflops = kernel_ms > 0.0 ? flops / (kernel_ms / 1000.0) / 1e12 : 0.0;
+        const double tflops = flops / (best_per_rep / 1000.0) / 1e12;
         total_flops += flops;
-        total_ms += best;
-        total_kernel_ms += kernel_ms;
-        std::printf("%-9s %5zux%-5zu t=%-4zu best=%7.2f ms (%.2f) | kernel=%6.2f ms "
-                    "(%6.2f TFLOP/s) fence=%5.2f copy=%5.2f ms\n",
-                    sh.name, sh.rows, sh.cols, tokens, best, tflops, kernel_ms, ktflops,
-                    fence_ms, copy_ms);
+        total_ms += best_per_rep;
+
+        // Device stamp, when the bracket around the whole repetition group produced
+        // one. This is the same quantity as best_per_rep minus the 1/reps host copy,
+        // so a close agreement is the cross-check; a 0.00 here means "not measured".
+        char dev[96];
+        if (timing.samples != 0 && timing.dispatch_us > 0.0) {
+            const double dev_ms = timing.dispatch_us / 1000.0;
+            total_device_ms += dev_ms;
+            ++device_samples;
+            std::snprintf(dev, sizeof(dev), "device=%6.3f ms (%6.2f TFLOP/s)",
+                          dev_ms, flops / (dev_ms / 1000.0) / 1e12);
+        } else {
+            std::snprintf(dev, sizeof(dev), "device=not measured");
+        }
+        std::printf("%-9s %5zux%-5zu t=%-4zu reps=%-3zu kernel=%7.3f ms (%6.2f TFLOP/s) %s\n",
+                    sh.name, sh.rows, sh.cols, tokens, reps, best_per_rep, tflops, dev);
     }
 
     if (total_ms > 0) {
-        std::printf("TOTAL wall %.2f ms -> %.2f TFLOP/s | kernel %.2f ms -> %.2f TFLOP/s "
-                    "(one layer's 4 big matmuls; 8000 tok/s needs ~15.4)\n",
-                    total_ms, total_flops / (total_ms / 1000.0) / 1e12,
-                    total_kernel_ms,
-                    total_kernel_ms > 0.0 ? total_flops / (total_kernel_ms / 1000.0) / 1e12 : 0.0);
+        std::printf("TOTAL kernel %7.3f ms -> %6.2f TFLOP/s (one layer's 4 big matmuls; "
+                    "8000 tok/s needs ~15.4)\n",
+                    total_ms, total_flops / (total_ms / 1000.0) / 1e12);
     }
     return 0;
 }

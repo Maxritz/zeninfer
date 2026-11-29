@@ -17,14 +17,55 @@
 // the lever is work per thread at a small footprint - hence an 8-row x 4-token micro
 // tile (32 accumulators, 8.2 KB shared) on a 128-row x 64-token tile.
 //
-// Plain Direct3D 12: [numthreads(16,16)], no wave intrinsics, no lane or wave-size
-// assumptions. Shader Model 6.4 is required only for dot4add_i8packed; this shader
-// alone is built at cs_6_4 and a device below that simply fails to build the PSO, so
-// the caller keeps the fp32 tile.
+// That conclusion was measured again with the dispatch repeated inside one submission
+// (gemm bench, reps=20, which removes the host copy that used to dominate a single
+// call). Per 32-column block, with 128 rows x 64 tokens per workgroup:
+//   full block                                   0.24 ms   (ffn_gate, 17.8 TFLOP/s)
+//   same block, weights+activations not loaded   0.12 ms   (35.9 TFLOP/s)
+//   same block, one quarter of the dot products  0.19 ms   (22.6 TFLOP/s)
+// So 57% of the inner loop is waiting on the weight/activation loads and only ~36% is
+// dot4add issue. Three changes follow from that, and they are what this version does:
 //
-// Accuracy: activations are int8 with one scale per 32-element block (max|x|/127), the
-// same granularity the weight blocks already use, so the error is bounded by the int8
-// activation step rather than by the reduction. Not bit-parity with the fp32 path.
+//   1. The next block's weight uint4 (16 B per lane, two lanes per 32-byte block) is
+//      fetched *before* the current block's dots, so its latency overlaps a full
+//      block of arithmetic instead of stalling in front of the barrier.
+//   2. The activation floats are loaded once into registers and quantised from those
+//      registers. The old version loaded the same 32 floats twice: once for the
+//      per-thread |x| maximum, once to quantise.
+//   3. The four threads that share a token reduce their partial |x| maxima with a
+//      four-lane shuffle instead of through a groupshared array, which removes the
+//      barrier that array needed. Two barriers per block remain, the minimum that
+//      keeps the double-buffered stage and the dots from overlapping.
+//
+// Plain Direct3D 12: [numthreads(16,16)], no lane-count assumptions. The shuffle uses
+// xor-within-quad (lane ^ 1, lane ^ 2), which stays inside the four consecutive lanes
+// that stage one token on both wave32 and wave64, so no wave size is assumed. Shader
+// Model 6.4 is required for dot4add_i8packed; a device below that fails to build the
+// PSO and the caller keeps the fp32 tile.
+//
+// Accuracy: unchanged from the previous version. Activations are int8 with one scale
+// per 32-element block (max|x|/127), the same granularity the weight blocks already
+// use, so the error is bounded by the int8 activation step rather than by the
+// reduction. Not bit-parity with the fp32 path; zen_d3d12_gemm_parity gates it.
+//
+// Measurement switches (all default 0, only read by dxc -D so a compiled-out probe
+// costs nothing):
+//   I8_ABLATE_NO_GLOBAL=1  lane-varying values instead of the weight/activation loads
+//   I8_ABLATE_NO_LDS=1     lane-varying values instead of the shared-memory reads
+//   I8_ABLATE_FEWER_DOTS=1 one dot per four (wrong results on purpose)
+// Each is a probe, never shipped. The mid-file redefinitions used to silently
+// override the command line (the compiler warned "macro redefined" and the probe
+// measured nothing); they are guarded with #if !defined now.
+
+#if !defined(I8_ABLATE_NO_LDS)
+#define I8_ABLATE_NO_LDS 0
+#endif
+#if !defined(I8_ABLATE_FEWER_DOTS)
+#define I8_ABLATE_FEWER_DOTS 0
+#endif
+#if !defined(I8_ABLATE_NO_GLOBAL)
+#define I8_ABLATE_NO_GLOBAL 0
+#endif
 
 cbuffer GemmParams : register(b0)
 {
@@ -51,7 +92,6 @@ groupshared uint  ws[KG][WSTRIDE];   // raw weight groups [group][row]
 groupshared uint  xs[KG][XSTRIDE];   // int8 activation groups [group][token]
 groupshared float wsc[RM];           // weight block scale per row
 groupshared float xsc[TM];           // activation block scale per token
-groupshared float xamax[4][TM];      // partial |x| max, four threads per token
 
 [numthreads(16, 16, 1)]
 void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
@@ -78,7 +118,8 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint w_soff = (tid & 1u) * 16u;   // 0 or 16 bytes
     const uint w_g0 = w_soff >> 2u;         // group 0 or 4
     // Activations: thread t stages token (t >> 2), 8 columns of it - four threads
-    // cover one 32-float row.
+    // cover one 32-float row, and those four threads are consecutive, so they are one
+    // quad for the shuffle reduction below.
     const uint x_stok = tid >> 2u;          // 0..63
     const uint x_scol = (tid & 3u) * 8u;    // 0, 8, 16, 24
     const uint x_g0 = x_scol >> 2u;         // 0, 2, 4, 6
@@ -88,6 +129,8 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool w_ok = w_row < rows;
     const bool x_ok = x_tok < token_count;
     const uint x_row_va = (x_tok * cols) * 4u;
+    const uint w_base_va = (w_row * blocks_per_row) * 32u + w_soff;
+    const uint s_base = w_row * blocks_per_row;
 
     float acc[8][4];
     [unroll]
@@ -100,65 +143,25 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
+    // ---- prologue: block 0's weights into registers, so the loop body can prefetch
+    // block b + 1 while it works on block b.
+    uint4 wp = uint4(0u, 0u, 0u, 0u);
+    float wscale = 0.0f;
+#if I8_ABLATE_NO_GLOBAL
+    wp = uint4(0x01010101u * (tid + 1u), 0x02020202u ^ tid, 0x03030303u + tid, 0x04040404u * tid);
+    wscale = 0.5f;
+#else
+    if (w_ok)
+    {
+        wp = qbuf.Load<uint4>(w_base_va);
+        wscale = sbuf[s_base];
+    }
+#endif
+
     for (uint b = 0; b < blocks_per_row; ++b)
     {
-        // ---- weights: raw bytes straight into shared, group-major
-        uint4 wp = uint4(0u, 0u, 0u, 0u);
-        float wscale = 0.0f;
-        // Probe 3: drop the global weight/activation loads (lane-varying values instead,
-        // so nothing folds) while keeping the barriers, quantise, epilogue and stores.
-#if I8_ABLATE_NO_GLOBAL
-        wp = uint4(0x01010101u * (b + 1u) + tid, 0x02020202u ^ b, 0x03030303u + tid, 0x04040404u * b);
-        wscale = 0.5f;
-#else
-        if (w_ok)
-        {
-            wp = qbuf.Load<uint4>((w_row * blocks_per_row + b) * 32u + w_soff);
-            wscale = sbuf[w_row * blocks_per_row + b];
-        }
-#endif
-        ws[w_g0 + 0u][w_srow] = wp.x;
-        ws[w_g0 + 1u][w_srow] = wp.y;
-        ws[w_g0 + 2u][w_srow] = wp.z;
-        ws[w_g0 + 3u][w_srow] = wp.w;
-        wsc[w_srow] = wscale;
-
-        // ---- activations, pass 1: per-thread partial |x| maximum
-        float amax = 0.0f;
-        if (x_ok)
-        {
-#if I8_ABLATE_NO_GLOBAL
-            const float4 a = float4(0.25f + b, 0.5f, 0.75f, 1.0f);
-            const float4 c = float4(1.25f, 1.5f, 1.75f, 2.0f + tid);
-#else
-            const uint xb = x_row_va + (b * 32u + x_scol) * 4u;
-            const float4 a = asfloat(xraw.Load<float4>(xb));
-            const float4 c = asfloat(xraw.Load<float4>(xb + 16u));
-#endif
-            const float4 v4[2] = {a, c};
-            [unroll]
-            for (uint q = 0; q < 2; ++q)
-            {
-                [unroll]
-                for (uint j = 0; j < 4; ++j)
-                {
-                    const float v = v4[q][j];
-                    const float m = v < 0.0f ? -v : v;
-                    amax = m > amax ? m : amax;
-                }
-            }
-        }
-        xamax[tid & 3u][x_stok] = amax;
-        GroupMemoryBarrierWithGroupSync();
-
-        // ---- pass 2: reduce the four partial maxima, quantise, pack into groups.
-        // Re-reading the slab is a cache hit and keeps eight floats out of the live set
-        // across the barrier.
-        const float block_amax = max(max(xamax[0][x_stok], xamax[1][x_stok]),
-                                     max(xamax[2][x_stok], xamax[3][x_stok]));
-        const float inv = block_amax > 0.0f ? 127.0f / block_amax : 0.0f;
-        xsc[x_stok] = block_amax > 0.0f ? block_amax / 127.0f : 0.0f;
-
+        // ---- activations: one global read of this block's 32 floats, kept in
+        // registers for both the maximum and the quantisation.
         float xv[8];
         [unroll]
         for (uint j = 0; j < 8; ++j)
@@ -167,12 +170,52 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         if (x_ok)
         {
+#if I8_ABLATE_NO_GLOBAL
+            xv[0] = 0.25f + b; xv[1] = 0.5f;  xv[2] = 0.75f;      xv[3] = 1.0f;
+            xv[4] = 1.25f;    xv[5] = 1.5f;  xv[6] = 1.75f;      xv[7] = 2.0f + tid;
+#else
             const uint xb = x_row_va + (b * 32u + x_scol) * 4u;
             const float4 a = asfloat(xraw.Load<float4>(xb));
             const float4 c = asfloat(xraw.Load<float4>(xb + 16u));
             xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
             xv[4] = c.x; xv[5] = c.y; xv[6] = c.z; xv[7] = c.w;
+#endif
         }
+
+        // ---- block maximum over the four threads that share this token: xor within
+        // the quad, which is the same four consecutive lanes on wave32 and wave64.
+        float amax = 0.0f;
+        [unroll]
+        for (uint j = 0; j < 8; ++j)
+        {
+            const float m = xv[j] < 0.0f ? -xv[j] : xv[j];
+            amax = m > amax ? m : amax;
+        }
+        const uint lane = WaveGetLaneIndex();
+        amax = max(amax, WaveReadLaneAt(amax, lane ^ 1u));
+        amax = max(amax, WaveReadLaneAt(amax, lane ^ 2u));
+
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+
+        // ---- prefetch block b + 1 before anything blocks on the current block.
+        uint4 wp_next = wp;
+        float wscale_next = wscale;
+#if !I8_ABLATE_NO_GLOBAL
+        if (b + 1u < blocks_per_row && w_ok)
+        {
+            wp_next = qbuf.Load<uint4>(w_base_va + (b + 1u) * 32u);
+            wscale_next = sbuf[s_base + b + 1u];
+        }
+#endif
+
+        // ---- stage the current block. Safe to write here: the barrier at the end of
+        // the previous iteration means every thread has finished reading the stage.
+        ws[w_g0 + 0u][w_srow] = wp.x;
+        ws[w_g0 + 1u][w_srow] = wp.y;
+        ws[w_g0 + 2u][w_srow] = wp.z;
+        ws[w_g0 + 3u][w_srow] = wp.w;
+        wsc[w_srow] = wscale;
+        xsc[x_stok] = amax > 0.0f ? amax / 127.0f : 0.0f;
 
         uint xq0 = 0u;
         uint xq1 = 0u;
@@ -200,16 +243,6 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 dot[i][j] = 0;
             }
         }
-// Measurement trap: I8_ABLATE_NO_LDS=1 replaces the per-group shared reads with
-// lane-varying values computed in registers, keeping every dot4add and the dependency
-// structure intact. If the kernel gets much faster the inner loop is bound by shared
-// memory issue bandwidth; if it barely moves, dot4add issue is the limit. Compiled out
-// (#if 0) in the shipped kernel.
-#ifndef I8_ABLATE_NO_LDS
-#define I8_ABLATE_NO_LDS 0
-#define I8_ABLATE_FEWER_DOTS 0
-#define I8_ABLATE_NO_GLOBAL 0
-#endif
 
         [unroll]
         for (uint g = 0; g < KG; ++g)
@@ -234,9 +267,6 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 const int w = (int)ws[g][r_base + i];
 #endif
                 dot[i][0] = dot4add_i8packed(w, x0, dot[i][0]);
-                // Probe 2: quarter the dot4add issue count, keep the rest of the block
-                // (barriers, epilogue, staging) identical, to split dot issue from the
-                // fixed per-block cost. Wrong results on purpose; never shipped.
 #if !I8_ABLATE_FEWER_DOTS
                 dot[i][1] = dot4add_i8packed(w, x1, dot[i][1]);
                 dot[i][2] = dot4add_i8packed(w, x2, dot[i][2]);
@@ -257,6 +287,9 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
 
         GroupMemoryBarrierWithGroupSync();
+
+        wp = wp_next;
+        wscale = wscale_next;
     }
 
     // acc[i][j] is row r_base+i, token t_base+j.

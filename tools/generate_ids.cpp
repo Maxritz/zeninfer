@@ -20,13 +20,14 @@ static bool parse_ids(const std::string& s,std::vector<std::uint32_t>& ids){
     }return !ids.empty();
 }
 int main(int argc,char**argv){
-    if(argc<4){std::cerr<<"usage: zen_generate_ids model.gguf (--prompt-ids 1,2,3 | --prompt-text \"text\") [--max-new 8] [--runs 3]\n";return 2;}
-    std::vector<std::uint32_t> prompt;std::string prompt_text;bool has_text=false;std::uint32_t max_new=8;std::uint32_t runs=1;
+    if(argc<4){std::cerr<<"usage: zen_generate_ids model.gguf (--prompt-ids 1,2,3 | --prompt-text \"text\") [--max-new 8] [--runs 3] [--same-prompt]\n";return 2;}
+    std::vector<std::uint32_t> prompt;std::string prompt_text;bool has_text=false;std::uint32_t max_new=8;std::uint32_t runs=1;bool same_prompt=false;
     for(int i=2;i<argc;++i){std::string a=argv[i];
         if(a=="--prompt-ids"&&i+1<argc){if(!parse_ids(argv[++i],prompt)){std::cerr<<"invalid token ID list\n";return 2;}}
         else if(a=="--prompt-text"&&i+1<argc){prompt_text=argv[++i];has_text=true;}
         else if(a=="--max-new"&&i+1<argc){try{max_new=static_cast<std::uint32_t>(std::stoul(argv[++i]));}catch(...){return 2;}}
         else if(a=="--runs"&&i+1<argc){try{runs=static_cast<std::uint32_t>(std::stoul(argv[++i]));}catch(...){return 2;}}
+        else if(a=="--same-prompt")same_prompt=true;
         else{std::cerr<<"unknown argument: "<<a<<"\n";return 2;}
     }
     if(!runs)runs=1;
@@ -48,9 +49,11 @@ int main(int argc,char**argv){
             // cache and turn every run after the first into a re-append instead
             // of a real prefill. Offsetting keeps all runs full-prefill while
             // weights stay warm from the first run's residency upload.
+            // --same-prompt keeps the prompt byte-identical instead, which is the
+            // only way to exercise the prefix-cache hit path inside one process.
             std::vector<std::uint32_t> run_prompt=prompt;
             const std::uint32_t vocab=model->config().vocab;
-            if(run)for(std::size_t i=1;i<run_prompt.size();++i)run_prompt[i]=(run_prompt[i]+run*1103)%vocab;
+            if(run&&!same_prompt)for(std::size_t i=1;i<run_prompt.size();++i)run_prompt[i]=(run_prompt[i]+run*1103)%vocab;
 #ifdef ZEN_HAS_D3D12
             const auto st0=zen::d3d12::stats();
 #endif

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <future>
+#include <mutex>
 #if defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
@@ -293,6 +294,11 @@ bool device_attention_available(std::uint32_t layers,std::size_t needed,std::uin
     if(!needed)return false;
     if(needed>kDeviceKvTokens)return false;
     if(!zen::d3d12::enabled())return false;
+    // Called once per layer per token, so the common path must be cheap: the backend
+    // publishes its configured shape in an atomic, and this reads it. Configure is
+    // reached only on the first call after a load/reset, and kv_cache_configure
+    // early-returns when the shape already matches, so a lost race is harmless.
+    if(zen::d3d12::kv_cache_ready(layers,kv_heads,head_dim))return true;
     return zen::d3d12::kv_cache_configure(layers,kDeviceKvTokens,kv_heads,head_dim);
 }
 #endif
@@ -451,6 +457,46 @@ const quant::Format* format_for_ggml(std::uint32_t id,gguf::Q8_1Layout q8_1_layo
 bool tensor_is_q8(const DenseTransformerRuntime::Tensor* t) {
     return t && t->raw && t->format && t->format->encoding==quant::Encoding::q8_0;
 }
+// K-quant matrices are dequantised and requantised to Q8_0 once at load, because the
+// fused D3D12 pipeline only accepts Q8_0 and the raw K-quant GEMM measures ~9x slower
+// than the Q8 one on the same weights. Expert stacks are left alone: the fused
+// pipeline rejects MoE wholesale, so promoting them would only multiply their VRAM.
+bool kquant_matrix(const quant::Format* f) {
+    if(!f)return false;
+    switch(f->encoding){
+    case quant::Encoding::q2_k: case quant::Encoding::q3_k: case quant::Encoding::q4_k:
+    case quant::Encoding::q5_k: case quant::Encoding::q6_k: return true;
+    default: return false; }
+}
+// ZEN_D3D12_REPACK_Q8=0 keeps the file's K-quant weights, which is the A/B baseline;
+// =1 forces the repack even without a device, so CPU and GPU can be compared on the
+// same repacked bytes; unset follows the backend.
+bool repack_q8_enabled() {
+    const char* e=std::getenv("ZEN_D3D12_REPACK_Q8");
+    if(e&&e[0]=='0'&&e[1]=='\0')return false;
+    if(e&&e[0]=='1'&&e[1]=='\0')return true;
+    return zen::d3d12::enabled();
+}
+// Which matrices to promote. Promoting a K-quant matrix to Q8_0 doubles its bytes, so
+// the win is never the bytes: it is gemv_batch running a layer's Q/K/V and gate|up as
+// ONE Q8 submission instead of one per matrix. That only happens when the whole group
+// is promoted, which is why the dense matrices are promoted as a set and why a partial
+// set is worse than none (Qwen3-8B Q4_K_M, 64-token prefill / 32 decode tok/s: dense
+// FFN only 17.7/21.2, attention only ~no change, everything 90-167/55.8 against
+// 48.1/16.9 unpromoted).
+//
+// Expert stacks are excluded and stay K-quant: promoting them costs 113 -> 214 MB per
+// tensor (~29 GB across a layer stack) and measured 2.5x slower prefill.
+//
+// No model-type gate. An earlier one refused promotion for mixture-of-experts models
+// on a 64-token measurement; at lengths people actually use, promoting the dense
+// matrices of GLM-4.7-Flash (experts still excluded) wins at every length tested:
+//   tokens   unpromoted      dense Q8
+//   64       4.0 / 3.6       3.8-3.9 / 4.1   (a wash inside this prompt's spread)
+//   128      3.8-3.9 / 3.0   4.6-4.7 / 3.5
+//   256      3.5 / 2.6       4.7 / 2.9
+// Qwen3-8B at 128: 49.5 / - -> 333 / -. The gain grows with prompt length, so the gate
+// was costing the speed it was added to protect.
 #endif
 // `validate_output=false` skips the output finite scan. Only the per-token decode
 // LM head passes false (ZEN_VALIDATE_LOGITS gate in forward()): it is the one call
@@ -486,6 +532,7 @@ bool tensor_matvec_batch(const DenseTransformerRuntime::Tensor* const* ts,const 
     for(std::size_t i=0;i<count;++i)if(!tensor_matvec(*ts[i],x,ys[i],rows[i],cols))return false;
     return true;
 }
+
 bool tensor_ffn(const DenseTransformerRuntime::Tensor& gate,const DenseTransformerRuntime::Tensor& up,
                 const DenseTransformerRuntime::Tensor& down,const float* x,float* out,
                 std::size_t ffn_rows,std::size_t cols,std::size_t rows){
@@ -996,6 +1043,12 @@ bool DenseTransformerRuntime::load(const std::filesystem::path& path,std::string
         // folded token table, which is only valid because the inverse is undone first.
         if(hadamard_.tied_output&&!report.config.hadamard_tied_output)return fail("Invalid prism.hadamard.tied_output");
     }
+    // One-time K-quant -> Q8_0 promotion (see kquant_matrix). Off under
+    // ZEN_D3D12_REPACK_Q8=0 or without a device, which is also the A/B baseline.
+    const bool repack_q8=repack_q8_enabled();
+    const quant::Format* q8_format=repack_q8?quant::find("Q8_0"):nullptr;
+    std::size_t repacked_count=0,repacked_bytes=0;
+    const auto repack_start=std::chrono::steady_clock::now();
     for(const auto& d:report.tensors){Tensor t;t.dims=d.dimensions;t.elements=1;for(auto dim:d.dimensions)t.elements*=static_cast<std::size_t>(dim);t.raw_bytes=static_cast<std::size_t>(d.byte_size);t.format=format_for_ggml(d.ggml_type,report.q8_1_layout);
         const bool matrix=d.name.find(".bias")==std::string::npos&&(d.role==model::TensorRole::token_embedding||d.role==model::TensorRole::output||d.role==model::TensorRole::query||d.role==model::TensorRole::key||d.role==model::TensorRole::value||d.role==model::TensorRole::attention_output||d.role==model::TensorRole::ffn_gate||d.role==model::TensorRole::ffn_up||d.role==model::TensorRole::ffn_down||d.role==model::TensorRole::expert_gate||d.role==model::TensorRole::expert_up||d.role==model::TensorRole::expert_down);
         // Per-tensor map trace. Flushed per line: the point of this trace is that it
@@ -1006,9 +1059,31 @@ bool DenseTransformerRuntime::load(const std::filesystem::path& path,std::string
         if(map_trace)std::fprintf(stderr,"[map] %-38s type=%u role=%d matrix=%d fmt=%s bytes=%zu\n",d.name.c_str(),d.ggml_type,int(d.role),int(matrix),t.format?t.format->name.c_str():"null",t.raw_bytes);
         if(matrix&&t.format&&d.offset<=mapped->size()&&report.tensor_data_offset<=mapped->size()-d.offset&&t.raw_bytes<=mapped->size()-report.tensor_data_offset-d.offset){t.raw=mapped->data()+report.tensor_data_offset+d.offset;}
         else {std::string e;if(map_trace)std::fprintf(stderr,"[map] fallback-decode %s\n",d.name.c_str());if(!gguf::read_tensor_f32(path,report,d.name,t.values,&e)){std::fflush(stderr);return fail("Tensor "+d.name+": "+e);}}
+        // Expert stacks are excluded: the MoE path reads them one slice at a time, so a
+        // promotion only doubles the bytes it has to stream (GLM-4.7-Flash: 113 -> 214 MB
+        // per tensor, 29 GB across the model, measured 2.5x slower prefill) and gains the
+        // fused pipeline nothing, because MoE layers never take it.
+        // Expert stacks stay K-quant even when ZEN_D3D12_REPACK_Q8=1 forces the dense
+        // promotion past the model gate: promoting them measured 113 -> 214 MB per
+        // tensor, ~29 GB of extra traffic and 2.5x slower prefill.
+        const bool expert_stack=d.role==model::TensorRole::expert_gate||d.role==model::TensorRole::expert_up||d.role==model::TensorRole::expert_down;
+        if(!expert_stack&&q8_format&&matrix&&t.raw&&t.format&&kquant_matrix(t.format)){
+            const std::size_t cols=t.dims.empty()?0:static_cast<std::size_t>(t.dims[0]);
+            const std::size_t rows=cols?t.elements/cols:0;
+            auto packed=quant::to_q8_0_blocks(*t.format,t.raw,rows,cols);
+            if(!packed.empty()){
+                t.owned=std::make_shared<std::vector<std::uint8_t>>(std::move(packed));
+                t.raw=t.owned->data();t.raw_bytes=t.owned->size();t.format=q8_format;
+                ++repacked_count;repacked_bytes+=t.raw_bytes;
+                if(map_trace)std::fprintf(stderr,"[repack] %-38s %s -> Q8_0 bytes=%zu\n",d.name.c_str(),format_for_ggml(d.ggml_type,report.q8_1_layout)->name.c_str(),t.raw_bytes);
+            }
+        }
         if(map_trace)std::fflush(stderr);
         tensors_.emplace(d.name,std::move(t));
     }
+    if(repacked_count)std::fprintf(stderr,"[repack] %zu K-quant matrices -> Q8_0 (%.1f MB) in %.1f s\n",
+        repacked_count,double(repacked_bytes)/(1024.0*1024.0),
+        std::chrono::duration<double>(std::chrono::steady_clock::now()-repack_start).count());
     // Per-layer head arrays with varying widths (laguna 48/64): zero-pad
     // smaller layers' attention projections to the max head count so the
     // uniform-max forward (buffer stride, KV cache) stays exact. Extra heads
@@ -2305,14 +2380,6 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
         std::vector<std::vector<float>>* nem_conv,std::vector<std::vector<float>>* nem_state)const{
     const std::size_t T=tokens.size(),E=config_.embedding,H=config_.heads,KH=config_.kv_heads,D=config_.head_dim,F=config_.ffn;
     if(!T||start_pos>config_.context||T>config_.context-start_pos||tail_count==0||tail_count>T)return false;
-#if defined(ZEN_HAS_D3D12)
-    // A call starts a new residual chain. The device keeps the previous call's rows and
-    // its host pointer, and the merged front reuses them whenever the token count
-    // matches -- which equal-sized prefill chunks and same-length prompts do -- so layer 0
-    // would normalise another chunk's (or another request's) last-layer output.
-    zen::d3d12::prefill_residual_invalidate();
-#endif
-    
     // Initialize D3D12 backend if available
     #if defined(ZEN_HAS_D3D12)
     if (!zen::d3d12::init()) {
@@ -2320,10 +2387,19 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
             std::printf("[d3d12] forward_batch: zen::d3d12::init() failed\n");
         }
     }
+    // A call starts a new residual chain. The device keeps the previous call's rows and
+    // its host pointer, and the merged front reuses them whenever the token count
+    // matches -- which equal-sized prefill chunks and same-length prompts do -- so layer 0
+    // would normalise another chunk's (or another request's) last-layer output.
+    zen::d3d12::prefill_residual_invalidate();
     #endif
     
     const std::size_t QW=std::size_t(H)*D,KW=std::size_t(KH)*D;
-    std::vector<float> x(T*E),norm(T*E),q(T*QW),k(T*KW),v(T*KW),att(T*QW),tmp(T*E),gate(T*F),up(T*F),ffn(T*F);
+    prefill_scratch_.resize(T,E,QW,KW,F);
+    auto& x=prefill_scratch_.x; auto& norm=prefill_scratch_.norm;
+    auto& q=prefill_scratch_.q; auto& k=prefill_scratch_.k; auto& v=prefill_scratch_.v;
+    auto& att=prefill_scratch_.att; auto& tmp=prefill_scratch_.tmp;
+    auto& gate=prefill_scratch_.gate; auto& up=prefill_scratch_.up; auto& ffn=prefill_scratch_.ffn;
     const auto* emb=tensor("token_embd.weight");if(!emb)return false;
     for(std::size_t t=0;t<T;++t){if(tokens[t]>=config_.vocab)return false;
         if(emb->raw&&emb->format){const auto rb=quant::row_bytes(*emb->format,E);if(!rb||!quant::dequantize(*emb->format,emb->raw+std::size_t(tokens[t])*rb,E,x.data()+t*E))return false;}
@@ -2376,7 +2452,15 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
     std::vector<std::vector<float>> prefill_cos_by_rd, prefill_sin_by_rd; // indexed by (D_l==512)
     std::vector<std::size_t> prefill_pairs_by_rd;
     std::future<void> prefetch;
-    for(std::uint32_t l=0;l<config_.layers;++l){if(prefetch.valid())prefetch.get();if(l+1<config_.layers&&prefetch_enabled_)prefetch=std::async(std::launch::async,[this,l]{prefetch_layer(l+1);});const std::string p="blk."+std::to_string(l)+".";
+    // The per-layer page-cache prefetch costs one std::async thread per layer, and the
+    // join at the top of the next iteration waits for an ~80 MB PrefetchVirtualMemory
+    // call: measured 0.85 ms per layer, 13.5 ms of a 34.5 ms T=128 prefill. The weights
+    // are never cold by then - loading the model repacks every tensor, which reads all
+    // of it - so this was pure overhead, exactly as the decode path already found
+    // ("~7 ms of a 61 ms step"). Off by default; ZEN_PREFILL_PREFETCH=1 restores it for
+    // a caller that prefills straight from a cold mapping.
+    static const bool prefill_prefetch=[](){const char* e=std::getenv("ZEN_PREFILL_PREFETCH");return e&&e[0]=='1';}();
+    for(std::uint32_t l=0;l<config_.layers;++l){if(prefetch.valid())prefetch.get();if(l+1<config_.layers&&prefetch_enabled_&&prefill_prefetch)prefetch=std::async(std::launch::async,[this,l]{prefetch_layer(l+1);});const std::string p="blk."+std::to_string(l)+".";
         // Host copy of the attention norm only for decode and for the host fallback:
         // the fused prefill front stages the RESIDUAL and normalises it inside its own
         // submission, which takes a ~0.47 ms/layer CPU loop out of every prefill layer.
@@ -4657,7 +4741,7 @@ bool DenseTransformerRuntime::warm(std::string* error)const{
     if(zen::d3d12::enabled()){
         zen::d3d12::prefill_residual_invalidate();
         zen::d3d12::kv_cache_reset();
-        zen::d3d12::kv_cache_configure(config_.layers,kDeviceKvTokens,config_.kv_heads,config_.head_dim);
+            zen::d3d12::kv_cache_configure(config_.layers,kDeviceKvTokens,config_.kv_heads,config_.head_dim);
     }
 #endif
     return true;
@@ -4673,6 +4757,15 @@ bool DenseTransformerRuntime::warm(std::string* error)const{
 // as 2048+12 against 436 ms as 1030+1030. When the remainder would land there, the prompt
 // is spread over the same number of smaller chunks instead; it stays within the limit
 // because the count is the ceiling of tokens/2048.
+void DenseTransformerRuntime::PrefillScratch::resize(std::size_t T,std::size_t E,std::size_t QW,
+                                                     std::size_t KW,std::size_t F){
+    if(tokens==T)return;   // every length below is a function of T alone
+    x.resize(T*E); norm.resize(T*E); tmp.resize(T*E);
+    q.resize(T*QW); att.resize(T*QW);
+    k.resize(T*KW); v.resize(T*KW);
+    gate.resize(T*F); up.resize(T*F); ffn.resize(T*F);
+    tokens=T;
+}
 bool DenseTransformerRuntime::prefill_chunked(const std::vector<std::uint32_t>& prompt,
         std::vector<std::vector<float>>& kc,std::vector<std::vector<float>>& vc,
         std::vector<float>& logits,const char* who,
@@ -4767,7 +4860,12 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
     // The device KV cache is not part of the host prefix cache. A hit restores kc/vc
     // on the host but leaves the device cache holding whatever the previous
     // generation left there, so decode would attend over keys that no longer match
-    // the restored values. Re-append the prefix before decoding.
+    // the restored values. Truncate it back to the prompt before anything else looks
+    // at it: the previous run's decoded tail sits at [prompt.size(), ...) and describes
+    // tokens this request has not produced, yet the residency check would keep
+    // reporting it as resident.
+    if(cache_hit)zen::d3d12::kv_cache_truncate(prompt.size());
+    // Then re-append the prefix before decoding.
     if(cache_hit&&!q35&&!config_.use_alibi&&
        device_attention_available(config_.layers,prompt.size(),config_.kv_heads,config_.head_dim,config_.rms_epsilon)){
         // ZI-P8: on a cache hit the device cache often still holds exactly these

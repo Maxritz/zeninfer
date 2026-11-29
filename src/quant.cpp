@@ -1248,10 +1248,22 @@ std::shared_ptr<std::vector<std::uint8_t>> ensure_gpu_q8(const Format& f,const s
         auto it=g_gpu_q8_registry.find(w);
         if(it!=g_gpu_q8_registry.end()&&it->second.rows==rows&&it->second.cols==cols)return it->second.buf;
     }
-    if(cols%32)return nullptr;
-    const auto rb=row_bytes(f,cols);if(!rb)return nullptr;
+    auto packed=to_q8_0_blocks(f,w,rows,cols);
+    if(packed.empty())return nullptr;
+    auto buf=std::make_shared<std::vector<std::uint8_t>>(std::move(packed));
+    std::lock_guard<std::mutex> lock(g_gpu_q8_mutex);
+    auto it=g_gpu_q8_registry.find(w);
+    if(it!=g_gpu_q8_registry.end()&&it->second.rows==rows&&it->second.cols==cols)return it->second.buf;
+    g_gpu_q8_registry[w]=RepackEntry{buf,rows,cols};
+    return buf;
+}
+} // namespace
+std::vector<std::uint8_t> to_q8_0_blocks(const Format& f,const std::uint8_t* w,
+                                         std::size_t rows,std::size_t cols){
+    if(!w||!rows||!cols||cols%32)return {};
+    const auto rb=row_bytes(f,cols);if(!rb)return {};
     const auto q8rb=(cols/32)*34;
-    auto buf=std::make_shared<std::vector<std::uint8_t>>(rows*q8rb);
+    std::vector<std::uint8_t> buf(rows*q8rb);
     // Parallel dequant: rows are independent (Bonsai is 800+ tensors; a
     // serial conversion of the whole 3.8GB took >2min and hung DX runs).
     std::atomic<bool> ok{true};
@@ -1261,7 +1273,7 @@ std::shared_ptr<std::vector<std::uint8_t>> ensure_gpu_q8(const Format& f,const s
         std::vector<float> row(cols);
         for(std::size_t r=rfirst;r<rlast&&ok.load(std::memory_order_relaxed);++r){
         if(!dequantize(f,w+r*rb,cols,row.data(),1.0f)){ok.store(false,std::memory_order_relaxed);break;}
-        std::uint8_t* dst=buf->data()+r*q8rb;
+        std::uint8_t* dst=buf.data()+r*q8rb;
         for(std::size_t b=0;b<cols/32;++b){
             float mx=0.0f;
             for(unsigned j=0;j<32;++j)mx=std::max(mx,std::fabs(row[b*32+j]));
@@ -1279,14 +1291,9 @@ std::shared_ptr<std::vector<std::uint8_t>> ensure_gpu_q8(const Format& f,const s
     };
     if(conv_count>1)zen::ComputePool::instance().parallel_for(rows,conv_count,conv_body);
     else conv_body(0,rows);
-    if(!ok.load())return nullptr;
-    std::lock_guard<std::mutex> lock(g_gpu_q8_mutex);
-    auto it=g_gpu_q8_registry.find(w);
-    if(it!=g_gpu_q8_registry.end()&&it->second.rows==rows&&it->second.cols==cols)return it->second.buf;
-    g_gpu_q8_registry[w]=RepackEntry{buf,rows,cols};
+    if(!ok.load())return {};
     return buf;
 }
-} // namespace
 void register_q8_repack(const std::uint8_t* raw, std::size_t rows, std::size_t cols,
                         std::vector<std::uint8_t> packed) {
     if(!raw||!rows||!cols||packed.empty())return;
@@ -1440,8 +1447,11 @@ static bool gemm_fast_parallel(bool (*fn)(const std::uint8_t*,const float*,float
 #endif
 bool gemv_batch(const Format& format,const std::uint8_t* const* weights,const float* input,
                 float* const* outputs,const std::size_t* rows,std::size_t columns,
-                std::size_t count,float scale,unsigned workers){
-    if(!weights||!input||!outputs||!rows||!count)return false;
+                std::size_t count,float scale,unsigned workers,
+                const float* const* inputs){
+    if(!weights||!outputs||!rows||!count)return false;
+    if(!input&&!inputs)return false;
+    const auto in_at=[&](std::size_t i){const float* v=inputs?inputs[i]:nullptr;return v?v:input;};
 #ifdef ZEN_HAS_D3D12
     if(format.encoding==Encoding::q8_0&&scale==1.0f&&count>1&&count<=zen::d3d12::kMaxBatch&&
        zen::d3d12::enabled()){
@@ -1449,7 +1459,7 @@ bool gemv_batch(const Format& format,const std::uint8_t* const* weights,const fl
         bool ready=true;
         for(std::size_t i=0;i<count;++i){
             if(!weights[i]){ready=false;break;}
-            tasks[i]={weights[i],outputs[i],rows[i],columns};
+            tasks[i]={weights[i],outputs[i],rows[i],columns,in_at(i)};
         }
         if(ready&&zen::d3d12::gemv_q8_0_batch(input,tasks,count))return true;
     }
@@ -1488,7 +1498,7 @@ bool gemv_batch(const Format& format,const std::uint8_t* const* weights,const fl
                     while(g>=offs[i]+rows[i])++i; // advance source slice
                     const std::size_t local=g-offs[i];
                     const std::size_t take=std::min<std::size_t>(last-g,rows[i]-local);
-                    if(!zen::gemv_q8_0_avx2(weights[i]+local*rb,input,outputs[i]+local,take,columns))ok.store(false,std::memory_order_relaxed);
+                    if(!zen::gemv_q8_0_avx2(weights[i]+local*rb,in_at(i),outputs[i]+local,take,columns))ok.store(false,std::memory_order_relaxed);
                     g+=take;
                 }
             });
@@ -1497,7 +1507,7 @@ bool gemv_batch(const Format& format,const std::uint8_t* const* weights,const fl
         }
     }
     for(std::size_t i=0;i<count;++i)
-        if(!gemv(format,weights[i],input,outputs[i],rows[i],columns,scale,workers))return false;
+        if(!gemv(format,weights[i],in_at(i),outputs[i],rows[i],columns,scale,workers))return false;
     return true;
 }
 // Batched prefill GEMM submission is default ON (ZEN_D3D12_BATCH=0 opts out):

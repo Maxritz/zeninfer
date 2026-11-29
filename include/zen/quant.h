@@ -53,6 +53,12 @@ bool q8_kblk_enabled() noexcept;
 bool q8_use_kblk(std::size_t tokens, std::size_t cols) noexcept;
 std::vector<std::uint8_t> repack_q8_0_kblk(const std::uint8_t* weights,
                                             std::size_t rows, std::size_t columns);
+// Dequantise a quantised matrix and requantise it into Q8_0 blocks (34 bytes per 32
+// values) -- the layout the D3D12 Q8 kernels and the fused pipeline read. row-major,
+// columns % 32 == 0. Returns empty on any failure. Used at load to promote K-quant
+// weights once, and by the per-call GPU Q8 fallback cache in gemm/gemv.
+std::vector<std::uint8_t> to_q8_0_blocks(const Format& format, const std::uint8_t* src,
+                                         std::size_t rows, std::size_t columns);
 std::size_t repacked_q8_0_kblk_bytes(std::size_t rows, std::size_t columns) noexcept;
 // Row-parallel repacked GEMM over a buffer built by repack_q8_0_kblk.
 // row_offset is ignored (always 0) because the buffer is global; rows/cols
@@ -76,7 +82,11 @@ void register_q8_repack(const std::uint8_t* raw, std::size_t rows, std::size_t c
 // trip once per matrix; falls back to one gemv per task when no GPU path applies.
 bool gemv_batch(const Format& format,const std::uint8_t* const* weights,const float* input,
                 float* const* outputs,const std::size_t* rows,std::size_t columns,
-                std::size_t count,float scale=1.0f,unsigned workers=0);
+                std::size_t count,float scale=1.0f,unsigned workers=0,
+                const float* const* inputs=nullptr);
+// `inputs` (optional) gives every task its own activation vector; null entries and a
+// null array fall back to the shared `input`. No caller passes it today: the MoE expert
+// batch that needed it was measured against the scalar path and removed.
 // Several GEMMs that share one input matrix (the Q|K|V and gate|up pattern
 // in a transformer prefill). Submitting them together avoids paying the fixed
 // queue round trip once per matrix; falls back to one gemm per task when no

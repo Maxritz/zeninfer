@@ -27,6 +27,10 @@ struct Stats {
     std::uint64_t weight_bytes{};
     std::uint64_t queue_us{};   // CPU time inside ExecuteCommandLists (driver acceptance)
     std::uint64_t wait_us{};    // fence wait only, GPU retire latency
+    // GPU time measured by timestamp queries and tiled per layer (the twelve stage
+    // deltas of each stamped layer submission). Unlike gpu_us, which several brackets
+    // can feed for one list, this counts each layer's GPU microsecond once.
+    std::uint64_t stamped_us{};
     std::uint64_t upload_us{};
     std::uint64_t alloc_us{};   // committed-resource creation + staging growth
     std::uint64_t stage_us{};   // staging buffer allocation/growth only
@@ -82,6 +86,35 @@ bool gemv_q8_0(const std::uint8_t* weights, const float* x, float* y,
                std::size_t rows, std::size_t columns) noexcept;
 bool gemm_q8_0(const std::uint8_t* weights, const float* input, float* output,
                std::size_t tokens, std::size_t rows, std::size_t columns) noexcept;
+
+// Device time for a GEMM submission, from the timestamp queries around the dispatch.
+// `samples` is 0 when the bracket produced no usable pair (tracing off, or a query
+// pair that did not advance), which is the caller's signal that `dispatch_us` is
+// "not measured" rather than "very fast".
+struct GemmTiming {
+    double dispatch_us{};  // per repetition, averaged over `reps`
+    double copy_us{};      // the single output copy that follows them
+    unsigned samples{};
+};
+
+// Same kernel and host path as gemm_q8_0, but records the dispatch `reps` times inside
+// ONE timestamp bracket and reports the average.
+//
+// That repetition is what makes the number readable at all. A single Dispatch packet
+// is issued to the compute engine and the queue's timestamp writes land at issue time,
+// so a lone dispatch measures a few microseconds no matter how long it then runs:
+// measured on an RX 9070 XT, one 8192x2048x128 Q8_0 dispatch reported 0.004 ms while
+// the same submission blocked 0.45 ms on its fence less a 0.15 ms copy. Repeating the
+// dispatch fills the queue's issue window, after which the closing timestamp can only
+// be written once the work has retired: 16 repetitions measured 3.47 ms total against
+// 3.66 ms of fence minus copy, i.e. 0.22 ms per dispatch on both clocks.
+//
+// Requires ZEN_D3D12_TRACE=1; without it nothing is stamped and `samples` is 0. Only
+// the default GEMM kernel is timed - the opt-in ZEN_D3D12_GEMM_RT variant keeps its own
+// path and reports no measurement.
+bool gemm_q8_0_timed(const std::uint8_t* weights, const float* input, float* output,
+                     std::size_t tokens, std::size_t rows, std::size_t columns,
+                     std::size_t reps, GemmTiming* timing) noexcept;
 // Call before freeing or rewriting a Q8_0 weight address. The device copy is cached
 // under the host pointer plus the shape, so a caller that hands the same address a
 // different tensor gets the previous bytes back unless it releases first.
@@ -103,8 +136,15 @@ struct GemvTask {
     float* y;
     std::size_t rows;
     std::size_t columns;
+    // Input vector for this task. Null means "use the batch's shared input", which is
+    // what the Q/K/V and gate/up groups pass. Setting it lets one submission carry
+    // matvecs whose inputs differ; nothing passes it today (the MoE expert batch that
+    // motivated it lost to the scalar path on GLM prefill and was removed).
+    const float* x{nullptr};
 };
-constexpr std::size_t kMaxBatch = 8;
+// Tasks per submission. Raised from 8 so a large group of independent matvecs fits in
+// one list instead of paying the queue round trip per group.
+constexpr std::size_t kMaxBatch = 32;
 
 // Submits every task in a single command list. A lone dispatch costs ~70us of fixed
 // queue latency on this stack against ~1-2us marginal per extra dispatch, so batching
@@ -217,6 +257,13 @@ bool kv_cache_configure(std::size_t layers, std::size_t context, std::size_t kv_
                         std::size_t head_dim) noexcept;
 void kv_cache_reset() noexcept;
 
+// True when the device KV cache is currently allocated for exactly this shape, so a
+// caller can skip kv_cache_configure - which takes the backend mutex and is therefore
+// contended by in-flight GPU work - on every layer of every token. Lock-free: reads a
+// shape word that kv_cache_configure publishes on success and kv_cache_reset clears, so
+// it cannot report a cache that has since been freed or reallocated to another shape.
+bool kv_cache_ready(std::size_t layers, std::size_t kv_heads, std::size_t head_dim) noexcept;
+
 // True when the device KV cache already holds, for EVERY layer, a contiguous resident
 // prefix covering every position in [first_pos, first_pos + count). A caller about to
 // re-append exactly that range (restoring a cached prompt prefix before decode) can
@@ -225,6 +272,14 @@ void kv_cache_reset() noexcept;
 // and is discarded by kv_cache_reset and by any kv_cache_configure that (re)creates
 // the cache buffers. false when the backend is absent, not initialised, or reset.
 bool kv_cache_prefix_resident(std::size_t first_pos, std::size_t count) noexcept;   // false when backend absent/reset
+
+// Drop every resident position at or beyond `length`, so the cache again describes
+// exactly [0, length). A reused prefix restores the host K/V but leaves the device
+// cache holding the previous run's decoded tail; without this the residency check
+// keeps describing positions that no longer match, and a later decode that trusts it
+// attends over them. Positions beyond `length` are simply marked absent, not zeroed:
+// the next append writes them. false when the backend is absent or reset.
+bool kv_cache_truncate(std::size_t length) noexcept;
 
 // Appends one token's k and v to the device cache, used by prefill so decode finds the
 // prompt positions there. Pure copy: two CopyBufferRegion calls, no dispatch.

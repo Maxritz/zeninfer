@@ -95,6 +95,10 @@ public:
         std::size_t raw_bytes{};  // Added for raw byte size
         std::string name; 
         const zen::quant::Format* format{}; 
+        // Bytes the runtime owns for this tensor, when its K-quant weights were
+        // repacked to Q8_0 at load; `raw` then points here instead of into the mmap.
+        // Shared so a copied Tensor keeps the buffer alive.
+        std::shared_ptr<std::vector<std::uint8_t>> owned;
     };
     
     struct Hadamard {
@@ -106,6 +110,21 @@ public:
         std::unordered_set<std::string> folded_names;
         void transform(float* x, std::size_t width, std::vector<float>& scratch) const;
         void unrotate(float* x, std::size_t width, std::vector<float>& scratch) const;
+    };
+
+    // Scratch shared by every prefill_chunked() call. Each buffer is written before
+    // it is read (embedding -> x, GEMM -> q/k/v, attention -> att, SiLU -> ffn), so
+    // nothing depends on it starting zeroed. Keeping them alive removes an
+    // allocate-and-zero of ~19 MB per call at T=128, which measured 9.6 ms of a
+    // 29.5 ms prefill_chunked(). Same single-instance assumption as kc/vc above: one
+    // runtime drives one device queue, so a second concurrent caller of the same
+    // instance is already unsupported.
+    struct PrefillScratch {
+        std::vector<float> x, norm, q, k, v, att, tmp, gate, up, ffn;
+        std::size_t tokens{};
+        // resize() only when the token count changes; every other length derives
+        // from it, and resize down does not release the capacity.
+        void resize(std::size_t T, std::size_t E, std::size_t QW, std::size_t KW, std::size_t F);
     };
 
     struct PrefixCache {
@@ -127,6 +146,7 @@ public:
     std::string architecture_name_;
     std::string chat_template_;
     std::vector<std::vector<float>> kc, vc, attn;
+    mutable PrefillScratch prefill_scratch_;
     std::vector<std::vector<std::vector<float>>> k_cache, v_cache;
     std::vector<std::vector<float>> attn_norm_weights, ffn_norm_weights;
     std::vector<const std::uint8_t*> attn_q_weights, attn_k_weights, attn_v_weights, attn_output_weights;
