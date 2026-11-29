@@ -16,10 +16,12 @@
 //        opened), never the one that was merely requested.
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "zen/diagnostics.h"
@@ -34,6 +36,19 @@ using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+// 64-bit FNV-1a over raw bytes. Comparing two builds needs a value that covers
+// every float and every token id; printing a handful of logits would miss a
+// one-ULP difference in the one that changed.
+std::uint64_t fnv1a(const void* data, std::size_t bytes) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = 1469598103934665603ull;
+    for (std::size_t i = 0; i < bytes; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
 }
 
 // Push N empty scopes through the same instrumentation path so the measurement
@@ -214,5 +229,28 @@ int main(int argc, char** argv) {
         zen::d3d12::trace_report();
     }
 #endif
+    // Cross-build fingerprint: for the same model and prompt, two builds of this
+    // tree must return bit-identical logits and token ids. Anything P0 touches
+    // (scratch reuse, prefetch ordering) is allowed to change timing, never values.
+    std::printf("\n---------------- cross-build fingerprint ----------\n");
+    for (const auto& g : {std::pair<const char*, const zen::runtime::Generation*>{"prefill", &pre},
+                          std::pair<const char*, const zen::runtime::Generation*>{"decode", &dec}}) {
+        const zen::runtime::Generation& gen = *g.second;
+        const std::uint64_t lfnv =
+            fnv1a(gen.last_logits.data(), gen.last_logits.size() * sizeof(float));
+        const std::uint64_t tfnv =
+            fnv1a(gen.token_ids.data(), gen.token_ids.size() * sizeof(std::uint32_t));
+        std::size_t arg = 0;
+        for (std::size_t i = 1; i < gen.last_logits.size(); ++i) {
+            if (gen.last_logits[i] > gen.last_logits[arg]) arg = i;
+        }
+        std::printf("[cmp] %-7s logits=%zu fnv=%016llx argmax=%zu first=%.9g last=%.9g | "
+                    "tokens=%zu fnv=%016llx\n",
+                    g.first, gen.last_logits.size(),
+                    static_cast<unsigned long long>(lfnv), arg,
+                    gen.last_logits.empty() ? 0.0 : double(gen.last_logits.front()),
+                    gen.last_logits.empty() ? 0.0 : double(gen.last_logits.back()),
+                    gen.token_ids.size(), static_cast<unsigned long long>(tfnv));
+    }
     return 0;
 }
