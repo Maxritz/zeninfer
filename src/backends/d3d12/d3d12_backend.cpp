@@ -5217,6 +5217,11 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     s.list->SetComputeRootSignature(s.root.Get());
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        // The stage table's own start boundary. 0 above is the layer-bracket start and is
+        // only emitted when those brackets are on, which they are not past 20 layers, so
+        // reading 0 left the table silently skipped for large models. Stamped adjacent so
+        // the two differ by packet spacing only.
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 112);
     }
 
     // 0. Attention RMS norm, in this submission: the CPU loop this replaces cost
@@ -5428,7 +5433,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     }
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 100 + 12,
+        s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 113,
                                  s.ts_read.Get(), 0);
     }
     s.list->Close();
@@ -5444,7 +5449,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     // boundary is skipped whole instead of being reported as a bogus delta.
     if (s.trace && s.ts_read) {
         std::uint64_t* st = nullptr;
-        const D3D12_RANGE range{0, 109 * sizeof(std::uint64_t)};
+        const D3D12_RANGE range{0, 113 * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
             // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
             // the earlier slots keep their published meaning. Slot 106 is absent because
@@ -5452,7 +5457,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
             // not two kernel times: probes read 100->101 as 1.2-6.4 us while an adjacent
             // stamp sat 0.2-0.8 us behind it, with both values advancing every layer, so
             // the pair reflects EndQuery's issue ordering rather than dispatch retirement.
-            static const int kSlot[11] = {0, 101, 102, 103, 111, 104, 105, 107, 108, 109, 110};
+            static const int kSlot[11] = {112, 101, 102, 103, 111, 104, 105, 107, 108, 109, 110};
             std::uint64_t b[11];
             for (int i = 0; i < 11; ++i) b[i] = st[kSlot[i]];
             bool ordered = true;
