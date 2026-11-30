@@ -145,9 +145,13 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint cols = blocks_per_row * 32u;
     // Split-K: group z owns blocks [k_begin, k_end) of the row. With I8_KSPLITS == 1
     // that is the whole row for the single group, so the plain kernel keeps its
-    // original loop bounds.
-    const uint k_begin = (blocks_per_row * gid.z) / I8_KSPLITS;
-    const uint k_end = (blocks_per_row * (gid.z + 1u)) / I8_KSPLITS;
+    // original loop bounds. The COUNT comes from the host (tokens_per_tile, which this
+    // kernel otherwise never reads) rather than from the compile-time constant: baking
+    // 4 into the CSO while dispatching z = 2 left half of K unsummed, which is a silent
+    // wrong answer, not a slow one.
+    const uint ksplits = I8_KSPLITS > 1u ? max(tokens_per_tile, 1u) : 1u;
+    const uint k_begin = (blocks_per_row * gid.z) / ksplits;
+    const uint k_end = (blocks_per_row * (gid.z + 1u)) / ksplits;
 
     // Weights: thread t stages row (t >> 1), 16 bytes of it - two threads cover one
     // 32-byte block, so the load is a 16-byte vector and consecutive threads read

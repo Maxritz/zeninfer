@@ -5427,6 +5427,17 @@ struct FfnPrefillPlan {
     std::uint32_t addn_groups{}, silu_groups{};
     ID3D12PipelineState* gemm_pso{};
     bool attn_on_device{};
+    // Split-K i8 (ZEN_D3D12_GEMM_I8_SPLITK, tokens >= 512): each FFN projection runs as
+    // `splits` K groups writing a [split][token][row] partial tile, then one reduction
+    // sums them. gemm_pso is the split build in that case and reduce_pso does the sum.
+    bool split{};
+    std::uint32_t splits{};
+    // The split build is a SEPARATE PSO: gemm_pso stays the plain i8 kernel, and a stage
+    // that is not split must run it. Dispatching the split kernel with z = 1 would sum
+    // only its first K group - a wrong answer that looks like a fast one.
+    ID3D12PipelineState* split_pso{};
+    ID3D12PipelineState* reduce_pso{};
+    std::uint64_t partials_va{};
 };
 
 bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
@@ -9842,6 +9853,36 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
         s.f_cap = static_cast<std::size_t>(b_total);
     }
 
+    // Split-K, on the same trigger and threshold as the standalone GEMM path
+    // (ZEN_D3D12_GEMM_I8_SPLITK=2..8, tokens >= 512): prefill and gemm_q8_0 must agree on
+    // when K is split, or the same weights time differently depending on who dispatches.
+    // Only the integer kernel has a split build, so a non-i8 selection ignores the flag.
+    static const std::uint32_t i8_splitk = [] {
+        const char* e = std::getenv("ZEN_D3D12_GEMM_I8_SPLITK");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0L;
+        return (v >= 2 && v <= 8) ? static_cast<std::uint32_t>(v) : 0u;
+    }();
+    const bool split = use_i8 && i8_splitk > 1u && tokens >= 512 &&
+                       s.pso_gemm_i8_split != nullptr && s.pso_gemm_i8_reduce != nullptr;
+
+    if (split) {
+        // One [split][token][row] tile set, sized for the widest projection (gate/up).
+        const std::size_t part_bytes =
+            static_cast<std::size_t>(tf) * i8_splitk * sizeof(float);
+        if (!s.gemm_partials || part_bytes > s.gemm_partials_cap) {
+            // Retired rather than reset: a carried list may still be reading the old one.
+            retire(s, s.gemm_partials);
+            s.gemm_partials = create_buffer(s.device.Get(), part_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (!s.gemm_partials) {
+                s.gemm_partials_cap = 0;
+                return false;
+            }
+            s.gemm_partials_cap = part_bytes;
+        }
+    }
+
     const std::size_t x_bytes = tokens * hidden * sizeof(float);
     if (!x_pre_staged && !ensure_upload(s.wbuf, s.w_cpu, s.w_cap, s.device.Get(), x_bytes)) {
         return false;
@@ -9891,7 +9932,9 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
         params->rows = static_cast<std::uint32_t>(rows);
         params->blocks_per_row = static_cast<std::uint32_t>(cols / kElemsPerBlock);
         params->token_count = static_cast<std::uint32_t>(tokens);
-        params->tokens_per_tile = tile;
+        // The i8 kernel does not read this; the split build takes its split count from
+        // here and q8_0_gemm_i8_reduce reads it back.
+        params->tokens_per_tile = (split && cols >= 4096u) ? i8_splitk : tile;
     };
     fill_gemm(kGemmBase, hidden, attn_width);
     fill_gemm(kGemmBase + 256, ffn_rows, hidden);
@@ -9958,6 +10001,11 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
     plan.silu_groups = static_cast<std::uint32_t>(silu_groups);
     plan.gemm_pso = gemm_pso;
     plan.attn_on_device = attn_on_device;
+    plan.split = split;
+    plan.splits = split ? i8_splitk : 0u;
+    plan.split_pso = split ? s.pso_gemm_i8_split.Get() : nullptr;
+    plan.reduce_pso = split ? s.pso_gemm_i8_reduce.Get() : nullptr;
+    plan.partials_va = split ? s.gemm_partials->GetGPUVirtualAddress() : 0;
     return true;
 }
 
@@ -9996,12 +10044,51 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     const UINT silu_groups = static_cast<UINT>(plan.silu_groups);
     const bool attn_on_device = plan.attn_on_device;
     ID3D12PipelineState* gemm_pso = plan.gemm_pso;
+    const bool split = plan.split;
+    const std::uint32_t splits = plan.splits;
+    const std::uint64_t partials_va = plan.partials_va;
 
     // The merged layer closes its attention half with the flash (or rope) PSO still
     // current, so bind the projection kernel here instead of inheriting whatever the
     // caller left. A standalone FFN list happened to start on this PSO, which is why
     // the merged layer's first stage ran the attention shader and produced garbage.
     s.list->SetPipelineState(gemm_pso);
+
+    // One FFN projection. With split-K on this becomes the pair gemm_locked issues: a
+    // dispatch of `splits` K groups into the [split][token][row] partials tile, a UAV
+    // barrier, then the reduction into the real destination. Same split order, so the
+    // bits match the standalone path rather than merely approximating it.
+    auto gemm_stage = [&](std::uint64_t slot, ID3D12Resource* q, std::uint64_t s_va,
+                          std::uint64_t src, std::uint64_t dst, std::size_t stage_rows,
+                          std::size_t stage_cols, UINT row_groups) {
+        s.list->SetComputeRootConstantBufferView(0, params_base + slot);
+        s.list->SetComputeRootShaderResourceView(1, q->GetGPUVirtualAddress());
+        s.list->SetComputeRootShaderResourceView(2, s_va);
+        s.list->SetComputeRootShaderResourceView(3, src);
+        s.list->SetComputeRootShaderResourceView(4, src);
+        // Only the K-heavy projection pays for the split: the others are 2048 wide, and
+        // splitting them only adds a second dispatch plus a partial-tile round trip.
+        const bool split_here = split && stage_cols >= 4096u;
+        if (!split_here) {
+            s.list->SetPipelineState(gemm_pso);
+            s.list->SetComputeRootUnorderedAccessView(5, dst);
+            s.list->Dispatch(row_groups, gemm_groups_y, 1);
+            return;
+        }
+        s.list->SetPipelineState(plan.split_pso);
+        s.list->SetComputeRootUnorderedAccessView(5, partials_va);
+        s.list->Dispatch(row_groups, gemm_groups_y, splits);
+        uav_barrier(s, s.gemm_partials.Get());
+        s.list->SetPipelineState(plan.reduce_pso);
+        s.list->SetComputeRootUnorderedAccessView(5, dst);
+        s.list->SetComputeRootUnorderedAccessView(6, partials_va);
+        const UINT elements = static_cast<UINT>(tokens * stage_rows);
+        (void)elements;
+        s.list->Dispatch((elements + 255u) / 256u, 1, 1);
+        // The next stage's split writes the partials this reduction just read.
+        uav_barrier(s, s.gemm_partials.Get());
+        s.list->SetPipelineState(gemm_pso);
+    };
 
     // 1. attn_output GEMM: A.t0 = W_attn @ att  (input staged on xbuf, or read
     // straight out of fa_out when flash left it on the device).
@@ -10012,13 +10099,8 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
         transition(s, s.fa_out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    s.list->SetComputeRootConstantBufferView(0, params_base + kGemmBase);
-    s.list->SetComputeRootShaderResourceView(1, ao_q->GetGPUVirtualAddress());
-    s.list->SetComputeRootShaderResourceView(2, ao_s);
-    s.list->SetComputeRootShaderResourceView(3, attn_va);
-    s.list->SetComputeRootShaderResourceView(4, attn_va);
-    s.list->SetComputeRootUnorderedAccessView(5, a_base + a_t0);
-    s.list->Dispatch(static_cast<UINT>(plan.groups_hidden), gemm_groups_y, 1);
+    gemm_stage(kGemmBase, ao_q.Get(), ao_s, attn_va, a_base + a_t0, plan.hidden,
+               plan.attn_width, static_cast<UINT>(plan.groups_hidden));
 
     // 2. residual: B.h1 = A.t0 + x  (addn reads A.t0, so A becomes an SRV).
     transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -10053,21 +10135,11 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     transition(s, s.fbuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     s.list->SetPipelineState(gemm_pso);
-    s.list->SetComputeRootConstantBufferView(0, params_base + kGemmBase + 256);
-    s.list->SetComputeRootShaderResourceView(1, g_q->GetGPUVirtualAddress());
-    s.list->SetComputeRootShaderResourceView(2, g_s);
-    s.list->SetComputeRootShaderResourceView(3, a_base + a_h2);
-    s.list->SetComputeRootShaderResourceView(4, a_base + a_h2);
-    s.list->SetComputeRootUnorderedAccessView(5, b_base + b_g);
-    s.list->Dispatch(static_cast<UINT>(plan.groups_ffn), gemm_groups_y, 1);
+    gemm_stage(kGemmBase + 256, g_q.Get(), g_s, a_base + a_h2, b_base + b_g, plan.ffn_rows,
+               plan.hidden, static_cast<UINT>(plan.groups_ffn));
 
-    s.list->SetComputeRootConstantBufferView(0, params_base + kGemmBase + 512);
-    s.list->SetComputeRootShaderResourceView(1, u_q->GetGPUVirtualAddress());
-    s.list->SetComputeRootShaderResourceView(2, u_s);
-    s.list->SetComputeRootShaderResourceView(3, a_base + a_h2);
-    s.list->SetComputeRootShaderResourceView(4, a_base + a_h2);
-    s.list->SetComputeRootUnorderedAccessView(5, b_base + b_u);
-    s.list->Dispatch(static_cast<UINT>(plan.groups_ffn), gemm_groups_y, 1);
+    gemm_stage(kGemmBase + 512, u_q.Get(), u_s, a_base + a_h2, b_base + b_u, plan.ffn_rows,
+               plan.hidden, static_cast<UINT>(plan.groups_ffn));
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageSilu);
     }
@@ -10094,13 +10166,8 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     transition(s, s.fbuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     s.list->SetPipelineState(gemm_pso);
-    s.list->SetComputeRootConstantBufferView(0, params_base + kGemmBase + 768);
-    s.list->SetComputeRootShaderResourceView(1, d_q->GetGPUVirtualAddress());
-    s.list->SetComputeRootShaderResourceView(2, d_s);
-    s.list->SetComputeRootShaderResourceView(3, a_base + a_f);
-    s.list->SetComputeRootShaderResourceView(4, a_base + a_f);
-    s.list->SetComputeRootUnorderedAccessView(5, b_base + b_d);
-    s.list->Dispatch(static_cast<UINT>(plan.groups_hidden), gemm_groups_y, 1);
+    gemm_stage(kGemmBase + 768, d_q.Get(), d_s, a_base + a_f, b_base + b_d, plan.hidden,
+               plan.ffn_rows, static_cast<UINT>(plan.groups_hidden));
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageAddn);
     }

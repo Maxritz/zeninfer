@@ -125,8 +125,11 @@ if(ZEN_BUILD_D3D12)
                   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl"
           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
                   "${cso}" "${header}" ${symbol}
+          # q8_0_gemm_i8.hlsl is included by the split and prequant builds, so a change
+          # to it has to rebuild them or their CSOs silently keep the old kernel.
           DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl"
                   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/flash_attention_common.h"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemm_i8.hlsl"
                   "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
           COMMENT "Compiling D3D12 shader ${shader} (${shader_model})"
           VERBATIM)
