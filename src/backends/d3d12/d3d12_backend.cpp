@@ -8270,11 +8270,18 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                   : hidden_bytes;
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, read_bytes};
-    if (FAILED(s.yread->Map(0, &read_range, &mapped))) return false;
-    std::memcpy(output, mapped, hidden_bytes);
-    if (lm_active) {
-        std::memcpy(lm->logits, static_cast<const std::uint8_t*>(mapped) + logits_off,
-                    lm->vocab_rows * sizeof(float));
+    {
+        // Host-side split of the post-fence tail: Map (which can sync), the logits
+        // copy, and the hidden-state copy are measured separately so the readback
+        // cost is a reading rather than the remainder of a subtraction.
+        zen::diag::Scope rb("decode.readback", zen::diag::Phase::host);
+        if (FAILED(s.yread->Map(0, &read_range, &mapped))) return false;
+        std::memcpy(output, mapped, hidden_bytes);
+        if (lm_active) {
+            zen::diag::Scope lc("decode.readback.logits", zen::diag::Phase::host);
+            std::memcpy(lm->logits, static_cast<const std::uint8_t*>(mapped) + logits_off,
+                        lm->vocab_rows * sizeof(float));
+        }
     }
     const D3D12_RANGE written{0, 0};
     s.yread->Unmap(0, &written);

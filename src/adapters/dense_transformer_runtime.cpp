@@ -4921,7 +4921,14 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
     std::mt19937_64 rng(options.seed?options.seed:std::random_device{}());
     for(std::uint32_t n=0;n<max_new;++n){
         if(cancelled&&cancelled->load(std::memory_order_relaxed))return fail("Generation cancelled");
-        const auto next=sample_logits(result.last_logits,options,rng);result.token_ids.push_back(next);
+        std::uint32_t next=0;
+        {
+            // Sampled under its own scope: in the greedy path this is a full 128256-entry
+            // argmax scan per token, previously hidden inside the untimed remainder.
+            zen::diag::Scope ss("decode.argmax",zen::diag::Phase::host);
+            next=sample_logits(result.last_logits,options,rng);
+        }
+        result.token_ids.push_back(next);
         // ZI-P8 selected-token validation: with ZEN_VALIDATE_LOGITS unset the decode
         // forward no longer finite-scans the whole vocab row, so this is the check
         // that still stops a non-finite logit from being returned. Greedy and the
