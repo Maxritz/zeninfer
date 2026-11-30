@@ -335,9 +335,6 @@ namespace ts {
 constexpr UINT kBracketOrigin = 0;
 constexpr UINT kLayerBracketFirst = 1;
 constexpr UINT kOpStampFirst = 41;
-// 100 marks the end of the attention norm dispatch. Nothing reads it: the table's first
-// boundary is kStageNormQkv (101), which is where the norm and QKV GEMMs end together.
-constexpr UINT kAttentionNormEndLegacy = 100;
 constexpr UINT kStageNormQkv = 101;
 constexpr UINT kStageQkNorm = 102;
 constexpr UINT kStageRope = 103;
@@ -1489,10 +1486,7 @@ void print_trace_report() {
                                                "ffn-addn"};
         std::uint64_t tot = 0;
         for (int i = 0; i < 10; ++i) tot += s.stage_us[i];
-        // These deltas are accumulated only by the merged prefill layer submission
-        // (slots 0, 100..111). Decode stamps a different range, so nothing here is
-        // decode time - the table used to be printed under the decode heading, where
-        // its ~1 ms/layer read as a contradiction of the 210 us/layer decode token.
+        // These rows are marker intervals between stamps, not kernel times.
         std::printf("     prefill layer stages        us/layer    share  (layers=%llu)",
                     (unsigned long long)s.stage_layers);
         std::cout << std::endl;
@@ -5351,9 +5345,6 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     uav_barrier(s, s.attn_norm_dev.Get());
     transition(s, s.attn_norm_dev.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kAttentionNormEndLegacy);
-    }
     // The QKV GEMMs below inherit the PSO the list was reset with, so the norm has to
     // hand it back: leaving pso_rms bound ran all three projections through RmsNorm.
     s.list->SetPipelineState(gemm_pso);
@@ -5569,12 +5560,6 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         std::uint64_t* st = nullptr;
         const D3D12_RANGE range{0, ts::kTableResolveCount * sizeof(std::uint64_t)};
         if (SUCCEEDED(s.ts_read->Map(0, &range, reinterpret_cast<void**>(&st)))) {
-            // Slot order, not numeric order: the KV-append boundary lives in slot 111 so
-            // the earlier slots keep their published meaning. Slot 106 is absent because
-            // gate and up are one dispatch. Slots 100 and 101 are one marker interval,
-            // not two kernel times: probes read 100->101 as 1.2-6.4 us while an adjacent
-            // stamp sat 0.2-0.8 us behind it, with both values advancing every layer, so
-            // the pair reflects EndQuery's issue ordering rather than dispatch retirement.
             static const int kSlot[11] = {ts::kTableStart,    ts::kStageNormQkv,
                                          ts::kStageQkNorm,   ts::kStageRope,
                                          ts::kStageKvAppend, ts::kStageFlash,
