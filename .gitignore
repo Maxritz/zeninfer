@@ -25,3 +25,9 @@ __pycache__/
 build_log*.txt
 
 build/
+
+# Local crash-breadcrumb dump written by the D3D12 backend on an unhandled fault.
+zen_diag_crash_breadcrumbs.txt
+
+# Local benchmark output (bench/ runner and zen_d3d12_*_bench runs).
+/bench-results/

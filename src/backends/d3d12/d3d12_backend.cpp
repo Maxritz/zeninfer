@@ -55,6 +55,7 @@
 #include "q8_0_gemv_dp4a_cso.h"
 #include "quantize_acts_cso.h"
 #include "q8_0_gemv_fp32_cso.h"
+#include "q8_0_gemv_batch_cso.h"
 #include "silu_mul_cso.h"
 #include "addn_cso.h"
 #include "rmsnorm_cso.h"
@@ -253,6 +254,9 @@ constexpr std::uint32_t kGemmRowsPerGroupT = 64;
 constexpr std::uint32_t kGemmTokensPerTileT = 64;
 // Below this many elements a dispatch costs more than the arithmetic it saves.
 constexpr std::size_t kMinElements = 256u * 1024u;
+// Batched decode GEMV prototype: one accumulator per stream, so the shader's
+// MAX_BATCH (q8_0_gemv_batch.hlsl) is the hard ceiling.
+constexpr std::size_t kMaxGemvBatch = 16;
 constexpr std::uint64_t kVRAMBudgetPercent = 80;
 constexpr double kSpinWaitUs = 2000.0;
 
@@ -261,6 +265,14 @@ struct GemvParams {
     std::uint32_t blocks_per_row;
     std::uint32_t rows_per_group;
     std::uint32_t reserved;
+};
+
+// Matches q8_0_gemv_batch.hlsl BatchGemvParams: {rows, blocks_per_row, rows_per_group, batch}.
+struct BatchGemvParams {
+    std::uint32_t rows;
+    std::uint32_t blocks_per_row;
+    std::uint32_t rows_per_group;
+    std::uint32_t batch;
 };
 
 // Matches quantize_acts.hlsl QuantParams: {uint blocks; uint columns;}.
@@ -330,10 +342,7 @@ enum class Comp : int {
 //   slot(s)     owner                        enabled by
 //   0           layer-bracket origin         TRACE, <=20 layers
 //   1..2L+1     per-layer brackets, 2/layer  same
-//   34..40      decode prologue stamps       OPSTAMPS
 //   41..57      layer-0 op stamps            OPSTAMPS  (kOpStampFirst)
-//   58..62      barrier / drain straddle     OPSTAMPS
-//   70..73      pre-attention bisection      OPSTAMPS  (exploratory, read back)
 //   101..111    stage table boundaries       TRACE     (106 unused: gate|up merged)
 //   112         stage table origin           TRACE     (kTableStart)
 //   124..125    whole decode token           TRACE     (kTokenStart/kTokenEnd)
@@ -395,6 +404,9 @@ struct State {
     // DP4A decode path (ZEN_D3D12_DP4A=1): int8-activation GEMV + the activation
     // quantizer that produces its input. Null when the CSO failed to build.
     ComPtr<ID3D12PipelineState> pso_gemv_dp4a;
+    // Prototype batched decode GEMV (ZEN_D3D12_GEMV_BATCH=1). Optional: null simply
+    // leaves gemv_q8_0_batched looping the per-sequence kernel.
+    ComPtr<ID3D12PipelineState> pso_gemv_b;
     ComPtr<ID3D12PipelineState> pso_quantize_acts;
     ComPtr<ID3D12PipelineState> pso_rope;
     // Batched prefill RoPE (ZEN_D3D12_ROPE_PREFILL=1, T >= MIN_T on the host).
@@ -1051,6 +1063,15 @@ bool gemm_i8_enabled() {
 // Q8_0 GEMM (scale multiplied once per block, mad() accumulation). Default OFF.
 bool gemm_sh_enabled() {
     const char* e = std::getenv("ZEN_D3D12_GEMM_SCALEHOIST");
+    return e && e[0] == '1';
+}
+
+// Batched decode GEMV prototype switch: ZEN_D3D12_GEMV_BATCH=1 selects
+// q8_0_gemv_batch.hlsl for gemv_q8_0_batched(). Default OFF; with the flag off the
+// call loops the per-sequence GEMV, which is the reference the prototype is checked
+// against and the path production decode keeps.
+bool gemv_batch_enabled() {
+    const char* e = std::getenv("ZEN_D3D12_GEMV_BATCH");
     return e && e[0] == '1';
 }
 
@@ -2142,6 +2163,9 @@ bool init_locked(State& s) {
     // DP4A decode path: built but never required (fall back to fp32 gemv when the
     // CSO is missing or the env gate is off).
     s.pso_gemv_dp4a = build_pso(s, zen_dx12_shaders::kQ8_0GemvDp4aCso, zen_dx12_shaders::kQ8_0GemvDp4aCsoSize);
+    // Batched decode GEMV prototype: built unconditionally, selected only by its flag.
+    s.pso_gemv_b = build_pso(s, zen_dx12_shaders::kQ8_0GemvBatchCso,
+                             zen_dx12_shaders::kQ8_0GemvBatchCsoSize);
     s.pso_quantize_acts = build_pso(s, zen_dx12_shaders::kQuantizeActsCso, zen_dx12_shaders::kQuantizeActsCsoSize);
     s.pso_rope = build_pso(s, zen_dx12_shaders::kRopeCso, zen_dx12_shaders::kRopeCsoSize);
     // Batched prefill RoPE: optional (default-off path). Null only disables the
@@ -2230,8 +2254,8 @@ bool init_locked(State& s) {
         D3D12_QUERY_HEAP_DESC query_desc{};
         query_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         // Pipeline needs 16 layers * 2 queries = 32. Prefill needs 4. Layer-0 op
-        // stamps occupy 41..57 and the pre-attention bisection probes 70..73, so the
-        // heap is oversized to 128 to keep room for diagnostics.
+        // stamps occupy 41..57, so the heap is oversized to 128 to keep room for
+        // diagnostics.
         query_desc.Count = 128;
         query_desc.NodeMask = 0;
         if (FAILED(s.device->CreateQueryHeap(&query_desc, IID_PPV_ARGS(&s.ts_heap)))) {
@@ -3349,6 +3373,133 @@ bool gemv_locked(State& s, const std::uint8_t* weights, const float* x, float* y
     }
     s.stats.readback_us += us_since(mark);
     ++s.stats.dispatches;
+    return true;
+}
+
+// Prototype batched decode GEMV: each 32-byte weight block is read once and applied to
+// `batch` activation vectors (q8_0_gemv_batch.hlsl). Same mapping as gemv_locked - one
+// warp per row, lane-strided blocks - so a given stream's accumulation order is
+// unchanged. Opt-in through gemv_batch_enabled(); the caller runs the per-sequence
+// kernel whenever this returns false.
+bool gemv_batch_locked(State& s, const std::uint8_t* weights, const float* x, float* y,
+                       std::size_t batch, std::size_t rows, std::size_t columns) {
+    using clock = std::chrono::steady_clock;
+    auto us_since = [](clock::time_point start) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - start).count());
+    };
+
+    if (columns % kElemsPerBlock != 0 || batch < 2 || batch > kMaxGemvBatch) {
+        return false;
+    }
+    WeightEntry* entry = lookup_weights(s, weights, rows, columns);
+    if (!entry) {
+        return false;
+    }
+
+    auto mark = clock::now();
+    const std::size_t blocks_per_row = columns / kElemsPerBlock;
+    const std::size_t x_bytes = batch * columns * sizeof(float);
+    const std::size_t y_bytes = batch * rows * sizeof(float);
+    if (!reserve_scratch(s, x_bytes, y_bytes)) {
+        return false;
+    }
+    std::memcpy(s.x_cpu, x, x_bytes);
+
+    // Slot 0: the single-stream decode GEMV's own parameter block. This call replaces
+    // that dispatch, so it never coexists with it in one submission.
+    auto* params = static_cast<BatchGemvParams*>(s.params_cpu);
+    params->rows = static_cast<std::uint32_t>(rows);
+    params->blocks_per_row = static_cast<std::uint32_t>(blocks_per_row);
+    params->rows_per_group = kRowsPerGroup;
+    params->batch = static_cast<std::uint32_t>(batch);
+    s.stats.prep_us += us_since(mark);
+
+    mark = clock::now();
+    s.allocator->Reset();
+    s.list->Reset(s.allocator.Get(), s.pso_gemv_b.Get());
+    s.stats.reset_us += us_since(mark);
+
+    mark = clock::now();
+    s.list->SetComputeRootSignature(s.root.Get());
+    s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress());
+    s.list->SetComputeRootShaderResourceView(1, entry->quants->GetGPUVirtualAddress());
+    s.list->SetComputeRootShaderResourceView(2, entry->scales_va);
+    s.list->SetComputeRootShaderResourceView(3, s.xbuf->GetGPUVirtualAddress());
+    s.list->SetComputeRootUnorderedAccessView(5, s.ybuf->GetGPUVirtualAddress());
+    if (s.trace) {
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    }
+    s.list->Dispatch(static_cast<UINT>((rows + kRowsPerGroup - 1) / kRowsPerGroup), 1, 1);
+    if (s.trace) {
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    }
+
+    if (!s.no_readback) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = s.ybuf.Get();
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        s.list->ResourceBarrier(1, &barrier);
+        s.list->CopyBufferRegion(s.yread.Get(), 0, s.ybuf.Get(), 0, y_bytes);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        s.list->ResourceBarrier(1, &barrier);
+    }
+    if (s.trace) {
+        s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                                 s.ts_read.Get(), 0);
+    }
+    s.list->Close();
+    s.stats.record_us += us_since(mark);
+
+    mark = clock::now();
+    ID3D12CommandList* lists[] = {s.list.Get()};
+    s.queue->ExecuteCommandLists(1, lists);
+    if (!wait_gpu(s)) {
+        return false;
+    }
+    s.stats.wait_us += us_since(mark);
+
+    mark = clock::now();
+    if (!s.no_readback) {
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{0, y_bytes};
+        if (FAILED(s.yread->Map(0, &read_range, &mapped))) {
+            return false;
+        }
+        std::memcpy(y, mapped, y_bytes);
+        const D3D12_RANGE write_range{0, 0};
+        s.yread->Unmap(0, &write_range);
+    }
+    s.stats.readback_us += us_since(mark);
+    ++s.stats.dispatches;
+    return true;
+}
+
+bool gemv_q8_0_batched(const std::uint8_t* weights, const float* x, float* y,
+                       std::size_t batch, std::size_t rows, std::size_t columns) noexcept {
+    if (batch < 2 || batch > kMaxGemvBatch || rows * columns < kMinElements) {
+        return false;
+    }
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s)) {
+        return false;
+    }
+    if (gemv_batch_enabled() && s.pso_gemv_b &&
+        gemv_batch_locked(s, weights, x, y, batch, rows, columns)) {
+        return true;
+    }
+    // Reference path (and the default): one submission per stream.
+    for (std::size_t i = 0; i < batch; ++i) {
+        if (!gemv_locked(s, weights, x + i * columns, y + i * rows, rows, columns)) {
+            ++s.stats.fallbacks;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -4780,6 +4931,7 @@ void shutdown() noexcept {
     s.gemm_xprep.Reset();
     s.gemm_xprep_cap = 0;
     s.pso_gemv_dp4a.Reset();
+    s.pso_gemv_b.Reset();
     s.pso_quantize_acts.Reset();
     s.pso_rope.Reset();
     s.pso_rope_prefill.Reset();
@@ -8224,7 +8376,8 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
 
         list->SetComputeRootSignature(s.root.Get());
 
-        stamp_op(0); // rms1 = [41, 42)
+        stamp_op(0); // attn-norm+qkv = [41, 45): norm and the three QKV GEMMs are one
+                     // marker interval, so only their shared closer is stamped
         if (use_fuseq_rms) {
             list->SetPipelineState(s.pso_rms_fuse.Get());
             list->SetComputeRootConstantBufferView(0, pb + kRms1);
@@ -8254,7 +8407,6 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         // transition - a UAV barrier is what orders the staging writes, since
         // the staging buffer (s.qact) is disjoint from arena B (qact_* prolog).
         transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        stamp_op(1); // q = [42, 43)
         if (use_dp4a) {
             // One quantize for the shared Q/K/V input (fused and unfused read the
             // same vector); the matvecs below consume the staging buffer. The
@@ -8271,18 +8423,9 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         if (use_fqkv) {
             gemv_auto(kGemvBase + 0, fqkv[li]->quants.Get(), fqkv[li]->scales_va,
                       a_base + a_h, b_base + b_q, q_width + 2 * kv_width, hidden);
-            // One dispatch covers q, k and v, so there is no boundary between them. Stamp
-            // both closers here rather than leaving slots 43/44 unwritten: unwritten slots
-            // keep the previous token's values, which is how a fused run reported a k/v
-            // split of 1.7/0.2 us (0.2 us for 1.11 MB is 5.5 TB/s, i.e. no GEMV at all).
-            // Zero-length rows are printed as n/a by the layer-0 table.
-            stamp_op(2);
-            stamp_op(3);
         } else {
             gemv_auto(kGemvBase + 0, w.qq.Get(), w.qs, a_base + a_h, b_base + b_q, q_width, hidden);
-            stamp_op(2); // k = [43, 44)
             gemv_auto(kGemvBase + 256, w.kq.Get(), w.ks, a_base + a_h, b_base + b_k, kv_width, hidden);
-            stamp_op(3); // v = [44, 45)
             gemv_auto(kGemvBase + 512, w.vq.Get(), w.vs, a_base + a_h,
                       k_direct ? (s.vcache->GetGPUVirtualAddress() + dst) : (b_base + b_v), kv_width,
                       hidden);
@@ -8354,66 +8497,18 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         D3D12_RESOURCE_STATES fbuf_after_append = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         stamp_op(6); // cache = [47, 48)
         if (k_direct) {
-            // In-stream probes kept at their historic slot positions so trace tooling
-            // stays comparable; probe0 (xbuf->yread, zero transitions) remains the
-            // no-transition copy baseline.
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 34);
-                s.list->CopyBufferRegion(s.yread.Get(), 0, s.xbuf.Get(), 0, 2048);
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 35);
-            }
-            // Straddle the barrier: slots 61/62 isolate its own GPU cost from the
-            // QKV/rope drain it waits on (58/59/60 keep their historic meaning).
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 61);
-            }
             uav_barrier(s, nullptr);
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 62);
-            }
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 58);
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 59);
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 60);
-            }
         } else {
             fbuf_after_append = D3D12_RESOURCE_STATE_COPY_SOURCE;
             transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(s, s.fbuf.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition_on(list, s.kcache.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             transition_on(list, s.vcache.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-            // In-stream probes: probe0 (xbuf->yread, zero transitions) is a
-            // no-transition copy baseline; the two per-copy stamps split the two
-            // cache appends so the big-destination cost can be attributed per copy.
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 34);
-                s.list->CopyBufferRegion(s.yread.Get(), 0, s.xbuf.Get(), 0, 2048);
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 35);
-            }
             list->CopyBufferRegion(s.kcache.Get(), dst, s.ybuf.Get(), a_kr, kv_bytes);
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 58);
-            }
             list->CopyBufferRegion(s.vcache.Get(), dst, s.fbuf.Get(), b_v, kv_bytes);
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 59);
-            }
             transition_on(list, s.kcache.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             transition_on(list, s.vcache.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 60);
-            }
-        }
-
-        // Diagnostic split of the pre-attention transitions (slots 36/37/38): the
-        // layer-0 cache bucket spans everything up to the attn stamp, and these two
-        // barriers were the only unmeasured work inside it.
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 36);
-        }
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 39);
         }
 
         // 8. Attention over the whole visible window. The caches are bound as UAVs at
@@ -8424,18 +8519,8 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
             // kernel reads it as an SRV.
             transition(s, s.ybuf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 37);
-        }
         // (datt stays in UNORDERED_ACCESS across layers: the previous layer's
         // o-gemv handed it back in UAV, so the attention dispatch needs no barrier.)
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 38);
-        }
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 40);
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 70);
-        }
         stamp_op(7); // attn = [48, 49)
         if (use_fuseq_attn) {
             list->SetPipelineState(s.pso_attn_fuse.Get());
@@ -8467,19 +8552,10 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
             list->Dispatch((a2 && !a3) ? static_cast<UINT>((heads + 1) / 2)
                                        : static_cast<UINT>(heads), 1, 1);
         }
-        if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-            s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 71);
-        }
         if (kv_direct) {
             // Order this layer's cache reads before the next layer's cache writes
             // (WAR hazard on the shared cache buffers).
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 72);
-            }
             uav_barrier(s, nullptr);
-            if (op_stamps && li == 0 && s.ts_heap && s.ts_read) {
-                s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 73);
-            }
         }
 
         // 9. attn_output matvec
@@ -8838,58 +8914,32 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                         }
                     }
                     if (op_ts && device_ms >= 0.0) {
-                        // Layer-0 per-op decomposition: op i spans stamps
-                        // (41+i) -> (42+i); copy-in spans layer start (1) -> 41.
+                        // These rows are marker intervals between stamps, not kernel times.
                         static const char* const op_names[] = {
-                            "copy-in", "rms1", "q-gemv", "k-gemv", "v-gemv",
-                            "rope-q", "rope-k", "cache-copy", "attn", "o-gemv",
-                            "addn1", "rms2", "gate-gemv", "up-gemv", "silu",
-                            "down-gemv", "addn2"};
+                            "copy-in", "attn-norm+qkv", "rope-q", "rope-k",
+                            "cache-copy", "attn", "o-gemv", "addn1", "rms2",
+                            "gate-gemv", "up-gemv", "silu", "down-gemv", "addn2"};
+                        // Row i spans bound[i] -> bound[i+1], so the rows tile [1, 57).
+                        static const std::size_t bound[] = {1,  41, 45, 46, 47, 48, 49,
+                                                            50, 51, 52, 53, 54, 55, 56,
+                                                            57};
+                        constexpr std::size_t kOpRows = sizeof(op_names) / sizeof(op_names[0]);
+                        static_assert(kOpRows + 1 == sizeof(bound) / sizeof(bound[0]),
+                                      "one boundary per row edge");
                         double op_total = 0.0;
                         std::printf("[d3d12] layer0 ops(pos=%zu):", layers[0].pos);
-                        for (std::size_t oi = 0; oi < 17; ++oi) {
-                            const std::size_t beg = oi == 0 ? 1 : op_stamp_first + oi - 1;
-                            const std::size_t end = op_stamp_first + oi;
-                            const double t = stamp_us(stamps[beg], stamps[end]);
+                        for (std::size_t oi = 0; oi < kOpRows; ++oi) {
+                            const double t = stamp_us(stamps[bound[oi]], stamps[bound[oi + 1]]);
                             op_total += t;
-                            // A zero-length row means the two stamps share an instant: the
-                            // boundary does not exist for this shape (k and v inside one
-                            // fused QKV dispatch). Printing 0.0 there would read as "this
-                            // stage is free" rather than "this stage was never separate".
                             if (t > 0.0) {
                                 std::printf(" %s=%.1f", op_names[oi], t);
                             } else {
                                 std::printf(" %s=n/a", op_names[oi]);
                             }
                         }
-                        // The rows tile [1,57) by construction, so total is the span from the
-                        // copy-in start to the addn2 close and edges measures only arithmetic
-                        // drift. Do not compare against slots 0/1 here: in this path they are
-                        // two adjacent prologue stamps (measured 0.7 us) and not a layer
-                        // bracket at all -- reading them as one is how a table comes to
-                        // "disagree" with a bracket it never spanned.
                         const double span_us = stamp_us(stamps[1], stamps[op_stamp_first + 16]);
                         std::printf(" | total=%.1f span=%.1f edges=%.1f\n", op_total, span_us,
                                     span_us - op_total);
-                        const double probe0 = stamp_us(stamps[34], stamps[35]);
-                        const double kcopy = stamp_us(stamps[op_stamp_first + 6], stamps[58]);
-                        const double vcopy = stamp_us(stamps[58], stamps[59]);
-                        const double cacheback = stamp_us(stamps[59], stamps[60]);
-                        const double bar = stamp_us(stamps[61], stamps[62]);
-                        const double tail = stamp_us(stamps[60], stamps[36]);
-                        const double ybtr = stamp_us(stamps[36], stamps[37]);
-                        const double dattr = stamp_us(stamps[37], stamps[38]);
-                        std::printf(" | probe0=%.1f kcopy=%.1f vcopy=%.1f cache-transitions=%.1f barrier=%.1f us\n",
-                                    probe0, kcopy, vcopy, cacheback, bar);
-                        std::printf(" | pre-attn: tail=%.1f ybuf-tr=%.1f datt-tr=%.1f us\n",
-                                    tail, ybtr, dattr);
-                        std::printf(" | bisect: nop=%.1f pre-pso=%.1f attn-disp=%.1f bar-in=%.1f bar=%.1f\n",
-                                    stamp_us(stamps[38], stamps[40]),
-                                    stamp_us(stamps[40], stamps[70]),
-                                    stamp_us(stamps[70], stamps[71]),
-                                    stamp_us(stamps[71], stamps[72]),
-                                    stamp_us(stamps[72], stamps[73]));
-                        std::printf(" | ops=%.0f us\n", op_total);
                     }
                     }
                     s.ts_read->Unmap(0, &ts_range);
@@ -9925,8 +9975,7 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
     const std::uint32_t rpg = use_v3 ? kGemmRowsPerGroupV3
                                      : (use_v2 ? kGemmRowsPerGroupV2 : kGemmRowsPerGroup);
     ID3D12PipelineState* gemm_pso = use_i8 ? s.pso_gemm_i8.Get()
-                                  : use_v3 ? s.pso_gemm_v3.Get()
-                                           : (use_v2 ? s.pso_gemm_v2.Get() : s.pso_gemm.Get());
+                                  : use_v2 ? s.pso_gemm_v2.Get() : s.pso_gemm.Get();
     auto fill_gemm = [&](std::uint64_t slot, std::size_t rows, std::size_t cols) {
         auto* params = reinterpret_cast<GemmParams*>(base + slot);
         params->rows = static_cast<std::uint32_t>(rows);

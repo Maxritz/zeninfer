@@ -110,7 +110,7 @@ if(ZEN_BUILD_D3D12)
       # includes the same source); q8_0_gemm_i8_reduce sums its partial tiles.
       # q8_0_gemm_i8_pq is the prequantised-activation build (I8_PREQUANT), fed by
       # q8_0_gemm_i8_prep, which derives the int8 blocks once per pass.
-      foreach(spec "q8_0_gemm|GemmQ8_0|kQ8_0GemmCso|cs_6_0" "q8_0_gemm_i8|GemmQ8_0I8|kQ8_0GemmI8Cso|cs_6_4" "q8_0_gemm_i8_split|GemmQ8_0I8|kQ8_0GemmI8SplitCso|cs_6_4" "q8_0_gemm_i8_reduce|GemmQ8_0I8Reduce|kQ8_0GemmI8ReduceCso|cs_6_4" "q8_0_gemm_i8_pq|GemmQ8_0I8|kQ8_0GemmI8PqCso|cs_6_4" "q8_0_gemm_i8_prep|GemmQ8_0I8Prep|kQ8_0GemmI8PrepCso|cs_6_4" "q8_0_gemm_sh|GemvQ8_0SH|kQ8_0GemmShCso|cs_6_0" "q8_0_gemm_v2|GemmQ8_0V2|kQ8_0GemmV2Cso|cs_6_0" "q8_0_gemm_v3|GemmQ8_0V3|kQ8_0GemmV3Cso|cs_6_0" "q8_0_gemm_t|GemmQ8_0T|kQ8_0GemmTCso|cs_6_0" "q8_0_gemm_rt|GemmQ8_0RT|kQ8_0GemmRtCso|cs_6_0" "q8_0_gemm_fused|GemmQ8_0Fused|kQ8_0GemmFusedCso|cs_6_0" "silu_mul|SiluMul|kSiluMulCso|cs_6_0" "rmsnorm|RmsNorm|kRmsNormCso|cs_6_0" "qk_norm|QkNorm|kQkNormCso|cs_6_0" "addn|Addn|kAddnCso|cs_6_0" "rope|Rope|kRopeCso|cs_6_0" "rope_prefill|RopePrefill|kRopePrefillCso|cs_6_0" "attention|Attention|kAttnCso|cs_6_0" "attention2|Attention2|kAttn2Cso|cs_6_0" "attention3|Attention3|kAttn3Cso|cs_6_0" "flash_attention|FlashAttentionWithCache|kFlashAttnCso|cs_6_0" "flash_attention_tile|FlashAttentionTile|kFlashAttnTileCso|cs_6_0" "flash_attention_keys|FlashAttentionKeys|kFlashAttnKeysCso|cs_6_0" "q8_0_gemm_dp4a|GemmQ8_0Dp4a|kQ8_0GemmDp4aCso|cs_6_4" "q8_0_gemm_q4k|GemmQ4_K|kQ8_0GemmQ4kCso|cs_6_0"
+      foreach(spec "q8_0_gemm|GemmQ8_0|kQ8_0GemmCso|cs_6_0" "q8_0_gemm_i8|GemmQ8_0I8|kQ8_0GemmI8Cso|cs_6_4" "q8_0_gemm_i8_split|GemmQ8_0I8|kQ8_0GemmI8SplitCso|cs_6_4" "q8_0_gemm_i8_reduce|GemmQ8_0I8Reduce|kQ8_0GemmI8ReduceCso|cs_6_4" "q8_0_gemm_i8_pq|GemmQ8_0I8|kQ8_0GemmI8PqCso|cs_6_4" "q8_0_gemm_i8_prep|GemmQ8_0I8Prep|kQ8_0GemmI8PrepCso|cs_6_4" "q8_0_gemm_sh|GemvQ8_0SH|kQ8_0GemmShCso|cs_6_0" "q8_0_gemm_v2|GemmQ8_0V2|kQ8_0GemmV2Cso|cs_6_0" "q8_0_gemm_v3|GemmQ8_0V3|kQ8_0GemmV3Cso|cs_6_0" "q8_0_gemm_t|GemmQ8_0T|kQ8_0GemmTCso|cs_6_0" "q8_0_gemm_rt|GemmQ8_0RT|kQ8_0GemmRtCso|cs_6_0" "q8_0_gemm_fused|GemmQ8_0Fused|kQ8_0GemmFusedCso|cs_6_0" "silu_mul|SiluMul|kSiluMulCso|cs_6_0" "rmsnorm|RmsNorm|kRmsNormCso|cs_6_0" "qk_norm|QkNorm|kQkNormCso|cs_6_0" "addn|Addn|kAddnCso|cs_6_0" "rope|Rope|kRopeCso|cs_6_0" "rope_prefill|RopePrefill|kRopePrefillCso|cs_6_0" "attention|Attention|kAttnCso|cs_6_0" "attention2|Attention2|kAttn2Cso|cs_6_0" "attention3|Attention3|kAttn3Cso|cs_6_0" "flash_attention|FlashAttentionWithCache|kFlashAttnCso|cs_6_0" "flash_attention_tile|FlashAttentionTile|kFlashAttnTileCso|cs_6_0" "flash_attention_keys|FlashAttentionKeys|kFlashAttnKeysCso|cs_6_0" "q8_0_gemm_dp4a|GemmQ8_0Dp4a|kQ8_0GemmDp4aCso|cs_6_4" "q8_0_gemm_q4k|GemmQ4_K|kQ8_0GemmQ4kCso|cs_6_0" "q8_0_gemv_batch|GemvQ8_0B|kQ8_0GemvBatchCso|cs_6_0"
       "q1_0_gemm|GemmQ1_0|kQ1_0GemmCso|cs_6_0" "q6_k_gemm|GemmQ6_K|kQ6_KGemmCso|cs_6_0" "rmsnorm_fuseq|RmsNormFused|kRmsNormFusedCso|cs_6_0" "silu_fuseq|SiluMulFused|kSiluFusedCso|cs_6_0" "attention_fuseq|AttentionFused|kAttnFusedCso|cs_6_0")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 shader)
@@ -297,6 +297,12 @@ if(ZEN_BUILD_D3D12)
       # so kernel changes can be judged without layer orchestration in the way.
       add_executable(zen_d3d12_gemm_bench tools/d3d12_gemm_bench.cpp)
       target_link_libraries(zen_d3d12_gemm_bench PRIVATE zen_core)
+
+      # Batched decode GEMV prototype bench (manual): B independent streams against one
+      # weight read. It checks the batched output against the per-sequence kernel and
+      # refuses to print timings if they disagree.
+      add_executable(zen_d3d12_gemv_batch_bench tools/d3d12_gemv_batch_bench.cpp)
+      target_link_libraries(zen_d3d12_gemv_batch_bench PRIVATE zen_core)
 
       # Batched prefill RoPE CPU-vs-GPU crossover bench (manual, not a ctest gate):
       # measures ms saved vs T for the prefill rope shapes so the T gate

@@ -113,6 +113,13 @@ void release_kquant_weights(const std::uint8_t* weights) noexcept;
 
 bool gemv_q8_0(const std::uint8_t* weights, const float* x, float* y,
                std::size_t rows, std::size_t columns) noexcept;
+// Prototype: B independent decode streams against one read of each weight block
+// (q8_0_gemv_batch.hlsl). x is [batch][columns], y is [batch][rows]. The batched kernel
+// is reached only with ZEN_D3D12_GEMV_BATCH=1; with the flag off (default) the call
+// loops gemv_q8_0 per stream, which is also the reference its output is checked
+// against. Returns false when the kernel is unavailable or batch is outside 2..16.
+bool gemv_q8_0_batched(const std::uint8_t* weights, const float* x, float* y,
+                       std::size_t batch, std::size_t rows, std::size_t columns) noexcept;
 bool gemm_q8_0(const std::uint8_t* weights, const float* input, float* output,
                std::size_t tokens, std::size_t rows, std::size_t columns) noexcept;
 
