@@ -21,7 +21,8 @@
 //
 // That conclusion was measured again with the dispatch repeated inside one submission
 // (gemm bench, reps=20, which removes the host copy that used to dominate a single
-// call). Per 32-column block, with 128 rows x 64 tokens per workgroup:
+// call). Per 32-column block, at the 128-row x 64-token workgroup this tile widened
+// from (the numbers are what motivated the widening, not a measurement of it):
 //   full block                                   0.24 ms   (ffn_gate, 17.8 TFLOP/s)
 //   same block, weights+activations not loaded   0.12 ms   (35.9 TFLOP/s)
 //   same block, one quarter of the dot products  0.19 ms   (22.6 TFLOP/s)
@@ -80,16 +81,15 @@ cbuffer GemmParams : register(b0)
 ByteAddressBuffer         qbuf   : register(t0);  // 32 raw bytes per Q8_0 block
 StructuredBuffer<float>   sbuf   : register(t1);  // one fp32 scale per weight block
 ByteAddressBuffer         xraw   : register(t2);  // [token][columns] float32
-StructuredBuffer<float>   xscale : register(t3);  // unused here, keeps the root layout
 RWStructuredBuffer<float> yvec   : register(u0);  // [token][rows]
 
-#define TM 128u                    // tokens per workgroup tile (two 64-token subtiles)
 #define TS 64u                     // tokens per subtile
+#define TM (2u * TS)               // tokens per workgroup tile: two subtiles share each staged block
 #define RM 128u                    // rows per workgroup tile
 #define KC 32u                     // columns per K step: exactly one Q8_0 block
 #define KG (KC / 4u)               // 8 four-byte groups: one dp4a each
 #define WSTRIDE (RM + 4u)          // 132 uints per group row
-#define XSTRIDE (TM + 4u)          // 68 uints per group row
+#define XSTRIDE (TM + 4u)          // 132 uints per group row
 
 groupshared uint  ws[KG][WSTRIDE];   // raw weight groups [group][row]
 groupshared uint  xs[KG][XSTRIDE];   // int8 activation groups [group][token]
@@ -129,11 +129,9 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     const uint w_row = row0 + w_srow;
     const bool w_ok = w_row < rows;
-    // Per-subtile token, validity and activation row address, indexed by subtile so
-    // the load, quantise and dot stages below are one loop body instead of two.
-    const uint x_tok[2] = {tok0 + x_stok, tok0 + x_stok + TS};
-    const bool x_ok[2] = {x_tok[0] < token_count, x_tok[1] < token_count};
-    const uint x_row_va[2] = {(x_tok[0] * cols) * 4u, (x_tok[1] * cols) * 4u};
+    // Activation token of subtile 0; subtile 1 is TS tokens further on. Both stages
+    // index by subtile so each is one unrolled body instead of two copies.
+    const uint x_tok0 = tok0 + x_stok;
     const uint w_base_va = (w_row * blocks_per_row) * 32u + w_soff;
     const uint s_base = w_row * blocks_per_row;
 
@@ -182,11 +180,8 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             {
                 xv[s][j] = 0.0f;
             }
-        }
-        [unroll]
-        for (uint s = 0; s < 2; ++s)
-        {
-            if (!x_ok[s])
+            const uint tok = x_tok0 + s * TS;
+            if (tok >= token_count)
             {
                 continue;
             }
@@ -194,7 +189,7 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             xv[s][0] = 0.25f + b; xv[s][1] = 0.5f;  xv[s][2] = 0.75f;     xv[s][3] = 1.0f;
             xv[s][4] = 1.25f;     xv[s][5] = 1.5f;  xv[s][6] = 1.75f;     xv[s][7] = 2.0f + tid + s;
 #else
-            const uint xb = x_row_va[s] + (b * 32u + x_scol) * 4u;
+            const uint xb = (tok * cols + b * 32u + x_scol) * 4u;
             const float4 a = asfloat(xraw.Load<float4>(xb));
             const float4 c = asfloat(xraw.Load<float4>(xb + 16u));
             xv[s][0] = a.x; xv[s][1] = a.y; xv[s][2] = a.z; xv[s][3] = a.w;
@@ -206,6 +201,7 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         // the quad, which is the same four consecutive lanes on wave32 and wave64.
         const uint lane = WaveGetLaneIndex();
         float amax[2];
+        float inv[2];
         [unroll]
         for (uint s = 0; s < 2; ++s)
         {
@@ -218,12 +214,6 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             m0 = max(m0, WaveReadLaneAt(m0, lane ^ 1u));
             amax[s] = max(m0, WaveReadLaneAt(m0, lane ^ 2u));
-        }
-
-        float inv[2];
-        [unroll]
-        for (uint s = 0; s < 2; ++s)
-        {
             inv[s] = amax[s] > 0.0f ? 127.0f / amax[s] : 0.0f;
         }
 

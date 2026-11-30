@@ -3177,8 +3177,6 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     const bool use_t = !dp4a && !use_i8 && gemm_t_enabled() && s.pso_gemm_t != nullptr;
     const std::uint32_t tile_v2 = use_v3 ? kTokensPerTileV3
                                     : (use_v2 ? kTokensPerTileV2 : kTokensPerTile);
-    constexpr std::uint32_t kTokensPerTileT = 64;
-    constexpr std::uint32_t kRowsPerGroupT = 64;
     const std::uint32_t rpg_v2 = use_v3 ? kGemmRowsPerGroupV3
                                    : (use_v2 ? kGemmRowsPerGroupV2 : kGemmRowsPerGroup);
 
@@ -3278,8 +3276,8 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     } else if (use_t) {
         // One workgroup per (64-row, 64-token) output tile. The kernel reads only
         // in-range tokens/rows, so the staging buffer needs no tile padding.
-        s.list->Dispatch(static_cast<UINT>((rows + kRowsPerGroupT - 1) / kRowsPerGroupT),
-                         static_cast<UINT>((tokens + kTokensPerTileT - 1) / kTokensPerTileT),
+        s.list->Dispatch(static_cast<UINT>((rows + kGemmRowsPerGroupT - 1) / kGemmRowsPerGroupT),
+                         static_cast<UINT>((tokens + kGemmTokensPerTileT - 1) / kGemmTokensPerTileT),
                          1);
     } else if (use_fused) {
         s.list->Dispatch(static_cast<UINT>((rows + 3u) / 4u), static_cast<UINT>((tokens + 3u) / 4u), 1);
@@ -3415,7 +3413,8 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
     const bool use_fused_b = !use_t_b && !use_v3_b && !use_v2_b && gemm_fused_enabled() && s.pso_gemm_fused != nullptr;
     const bool use_sh_b = !use_t_b && !use_v3_b && !use_v2_b && !use_fused_b && gemm_sh_enabled() && s.pso_gemm_sh != nullptr;
     const bool use_rt_b = !use_t_b && !use_v3_b && !use_v2_b && !use_fused_b && !use_sh_b && gemm_rt_enabled() && s.pso_gemm_rt != nullptr;
-    const std::uint32_t tile_b = use_t_b ? 64u
+    const std::uint32_t tile_b = use_i8_b ? kGemmTokensPerTileI8
+                              : use_t_b ? kGemmTokensPerTileT
                               : use_v3_b ? kTokensPerTileV3
                               : (use_v2_b ? kTokensPerTileV2 : kTokensPerTile);
     const std::uint32_t rpg_b = use_v3_b ? kGemmRowsPerGroupV3
@@ -3493,8 +3492,8 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
                 static_cast<UINT>((tokens + kGemmTokensPerTileI8 - 1) / kGemmTokensPerTileI8),
                 1);
         } else if (use_t_b) {
-            s.list->Dispatch(static_cast<UINT>((tasks[i].rows + 63u) / 64u),
-                             static_cast<UINT>((tokens + 63u) / 64u), 1);
+            s.list->Dispatch(static_cast<UINT>((tasks[i].rows + kGemmRowsPerGroupT - 1) / kGemmRowsPerGroupT),
+                             static_cast<UINT>((tokens + kGemmTokensPerTileT - 1) / kGemmTokensPerTileT), 1);
         } else if (use_fused_b) {
             s.list->Dispatch(
                 static_cast<UINT>((tasks[i].rows + 3u) / 4u),
@@ -5169,7 +5168,10 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     const std::uint64_t k_span = span(static_cast<std::uint64_t>(tokens) * kv_width * 4u);
     const std::uint64_t v_span = k_span;
     const std::uint64_t total = q_span + k_span + v_span;
-    const std::uint32_t x_tile = (use_i8 || use_t) ? 64u : kTokensPerTile;
+    // The staging is padded to one dispatch tile of the selected kernel: 128 tokens for
+    // the i8 tile, 64 for the fp32 tile.
+    const std::uint32_t x_tile =
+        use_i8 ? kGemmTokensPerTileI8 : (use_t ? kGemmTokensPerTileT : kTokensPerTile);
     const std::size_t padded_tokens = (tokens + x_tile - 1u) / x_tile * x_tile;
     const std::size_t x_bytes = padded_tokens * hidden * sizeof(float);
     // Flash scratch first: the FFN plan validates it, and without it the very first
@@ -9273,8 +9275,6 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
     const std::uint64_t a_base = s.ybuf->GetGPUVirtualAddress();
     const std::uint64_t b_base = s.fbuf->GetGPUVirtualAddress();
 
-    // Tile geometry differs: the integer kernel is a 2-D grid of 128-row x 64-token
-    // workgroups, the fp32 tiles are 1-D row tiles with an internal token loop.
     // Tile geometry differs: the integer kernel is a 2-D grid of 128-row x 128-token
     // workgroups, the fp32 tiles are 1-D row tiles with an internal token loop.
     auto gemm_groups_x = [&](std::size_t r) {
