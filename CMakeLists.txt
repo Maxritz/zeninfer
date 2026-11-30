@@ -10,7 +10,7 @@ option(ZEN_BUILD_HIP "Build the AMD HIP (ROCm) compute backend" OFF)
 set(ZEN_D3D12_AGILITY_DIR "H:/llamadx/update/microsoft.direct3d.d3d12.1.722.0-preview" CACHE PATH
     "DirectX Agility SDK package root (enables D3D12_OPTIONS16 / GPU upload heaps)")
 set(ZEN_DSTORAGE_DIR "H:/llamadx/update/microsoft.direct3d.directstorage.1.4.0-preview1-2603.504" CACHE PATH
-    "DirectStorage package root (native/include + native/lib/x64)")
+    "DirectStorage package root (native/include + native/lib/x64); enables ZEN_HAS_DSTORAGE")
 set(ZEN_HIP_ROCM_DIR "" CACHE PATH "ROCm install root containing bin/hipcc")
 set(ZEN_HIP_ARCH "gfx1201" CACHE STRING "AMDGPU target for the HIP kernels")
 set(ZEN_GGUF_FIXTURE_1 "" CACHE FILEPATH "Optional real GGUF fixture for runtime CTest")
@@ -106,7 +106,11 @@ if(ZEN_BUILD_D3D12)
       # The *_fuseq shaders are producer-fused quantize variants (DP4A decode
       # when ZEN_D3D12_DP4A_FUSEQ=1): each also quantises its output into the
       # qact int8/scale streams (u3/u4), bit-identical to quantize_acts.
-      foreach(spec "q8_0_gemm|GemmQ8_0|kQ8_0GemmCso|cs_6_0" "q8_0_gemm_i8|GemmQ8_0I8|kQ8_0GemmI8Cso|cs_6_4" "q8_0_gemm_sh|GemvQ8_0SH|kQ8_0GemmShCso|cs_6_0" "q8_0_gemm_v2|GemmQ8_0V2|kQ8_0GemmV2Cso|cs_6_0" "q8_0_gemm_v3|GemmQ8_0V3|kQ8_0GemmV3Cso|cs_6_0" "q8_0_gemm_t|GemmQ8_0T|kQ8_0GemmTCso|cs_6_0" "q8_0_gemm_rt|GemmQ8_0RT|kQ8_0GemmRtCso|cs_6_0" "q8_0_gemm_fused|GemmQ8_0Fused|kQ8_0GemmFusedCso|cs_6_0" "silu_mul|SiluMul|kSiluMulCso|cs_6_0" "rmsnorm|RmsNorm|kRmsNormCso|cs_6_0" "qk_norm|QkNorm|kQkNormCso|cs_6_0" "addn|Addn|kAddnCso|cs_6_0" "rope|Rope|kRopeCso|cs_6_0" "rope_prefill|RopePrefill|kRopePrefillCso|cs_6_0" "attention|Attention|kAttnCso|cs_6_0" "attention2|Attention2|kAttn2Cso|cs_6_0" "attention3|Attention3|kAttn3Cso|cs_6_0" "flash_attention|FlashAttentionWithCache|kFlashAttnCso|cs_6_0" "flash_attention_tile|FlashAttentionTile|kFlashAttnTileCso|cs_6_0" "flash_attention_keys|FlashAttentionKeys|kFlashAttnKeysCso|cs_6_0" "q8_0_gemm_dp4a|GemmQ8_0Dp4a|kQ8_0GemmDp4aCso|cs_6_4" "q8_0_gemm_q4k|GemmQ4_K|kQ8_0GemmQ4kCso|cs_6_0"
+      # q8_0_gemm_i8_split is the split-K build of q8_0_gemm_i8 (it sets I8_KSPLITS and
+      # includes the same source); q8_0_gemm_i8_reduce sums its partial tiles.
+      # q8_0_gemm_i8_pq is the prequantised-activation build (I8_PREQUANT), fed by
+      # q8_0_gemm_i8_prep, which derives the int8 blocks once per pass.
+      foreach(spec "q8_0_gemm|GemmQ8_0|kQ8_0GemmCso|cs_6_0" "q8_0_gemm_i8|GemmQ8_0I8|kQ8_0GemmI8Cso|cs_6_4" "q8_0_gemm_i8_split|GemmQ8_0I8|kQ8_0GemmI8SplitCso|cs_6_4" "q8_0_gemm_i8_reduce|GemmQ8_0I8Reduce|kQ8_0GemmI8ReduceCso|cs_6_4" "q8_0_gemm_i8_pq|GemmQ8_0I8|kQ8_0GemmI8PqCso|cs_6_4" "q8_0_gemm_i8_prep|GemmQ8_0I8Prep|kQ8_0GemmI8PrepCso|cs_6_4" "q8_0_gemm_sh|GemvQ8_0SH|kQ8_0GemmShCso|cs_6_0" "q8_0_gemm_v2|GemmQ8_0V2|kQ8_0GemmV2Cso|cs_6_0" "q8_0_gemm_v3|GemmQ8_0V3|kQ8_0GemmV3Cso|cs_6_0" "q8_0_gemm_t|GemmQ8_0T|kQ8_0GemmTCso|cs_6_0" "q8_0_gemm_rt|GemmQ8_0RT|kQ8_0GemmRtCso|cs_6_0" "q8_0_gemm_fused|GemmQ8_0Fused|kQ8_0GemmFusedCso|cs_6_0" "silu_mul|SiluMul|kSiluMulCso|cs_6_0" "rmsnorm|RmsNorm|kRmsNormCso|cs_6_0" "qk_norm|QkNorm|kQkNormCso|cs_6_0" "addn|Addn|kAddnCso|cs_6_0" "rope|Rope|kRopeCso|cs_6_0" "rope_prefill|RopePrefill|kRopePrefillCso|cs_6_0" "attention|Attention|kAttnCso|cs_6_0" "attention2|Attention2|kAttn2Cso|cs_6_0" "attention3|Attention3|kAttn3Cso|cs_6_0" "flash_attention|FlashAttentionWithCache|kFlashAttnCso|cs_6_0" "flash_attention_tile|FlashAttentionTile|kFlashAttnTileCso|cs_6_0" "flash_attention_keys|FlashAttentionKeys|kFlashAttnKeysCso|cs_6_0" "q8_0_gemm_dp4a|GemmQ8_0Dp4a|kQ8_0GemmDp4aCso|cs_6_4" "q8_0_gemm_q4k|GemmQ4_K|kQ8_0GemmQ4kCso|cs_6_0"
       "q1_0_gemm|GemmQ1_0|kQ1_0GemmCso|cs_6_0" "q6_k_gemm|GemmQ6_K|kQ6_KGemmCso|cs_6_0" "rmsnorm_fuseq|RmsNormFused|kRmsNormFusedCso|cs_6_0" "silu_fuseq|SiluMulFused|kSiluFusedCso|cs_6_0" "attention_fuseq|AttentionFused|kAttnFusedCso|cs_6_0")
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 shader)
@@ -191,8 +195,8 @@ if(ZEN_BUILD_D3D12)
                         "GPU upload heaps will report unsupported")
       endif()
 
-      # Optional standalone DirectStorage read-through measurement. This is not connected
-      # to the model weight upload path and its rate is not comparable with upload_ms.
+      # DirectStorage standalone file-to-GPU_UPLOAD measurement. It is deliberately not
+      # connected to model weight loading: its throughput cannot be compared with upload_ms.
       set(ZEN_DSTORAGE_INC "${ZEN_DSTORAGE_DIR}/native/include")
       set(ZEN_DSTORAGE_LIB "${ZEN_DSTORAGE_DIR}/native/lib/x64/dstorage.lib")
       set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/native/bin/x64")
@@ -200,7 +204,9 @@ if(ZEN_BUILD_D3D12)
         target_include_directories(zen_core PRIVATE "${ZEN_DSTORAGE_INC}")
         target_link_libraries(zen_core PUBLIC "${ZEN_DSTORAGE_LIB}")
         target_compile_definitions(zen_core PUBLIC ZEN_HAS_DSTORAGE=1)
-        target_sources(zen_core PRIVATE src/backends/d3d12/dstorage_loader.cpp)
+        # dstorage.dll is the API surface and dstoragecore.dll its implementation: the
+        # loader resolves the second one from beside the first, so a build that ships
+        # only the first fails at DStorageGetFactory rather than at a missing import.
         foreach(zen_ds_dll dstorage.dll dstoragecore.dll)
           if(EXISTS "${ZEN_DSTORAGE_BIN}/${zen_ds_dll}")
             add_custom_command(TARGET zen_redist_staging POST_BUILD
@@ -210,10 +216,12 @@ if(ZEN_BUILD_D3D12)
               COMMENT "  ${zen_ds_dll} (DirectStorage)")
           endif()
         endforeach()
+        target_sources(zen_core PRIVATE src/backends/d3d12/dstorage_loader.cpp)
         message(STATUS "DirectStorage standalone measurement enabled from ${ZEN_DSTORAGE_DIR} "
-                       "(ZEN_DSTORAGE=1; not used for weight uploads)")
+                       "(opt-in at runtime with ZEN_DSTORAGE=1; not used for weight uploads)")
       else()
-        message(STATUS "DirectStorage package not found at '${ZEN_DSTORAGE_DIR}'; standalone measurement unavailable")
+        message(STATUS "DirectStorage package not found at '${ZEN_DSTORAGE_DIR}'; "
+                       "ZEN_HAS_DSTORAGE is off and the standalone measurement is unavailable")
       endif()
 
       target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)
@@ -316,14 +324,21 @@ if(ZEN_BUILD_D3D12)
         # Copying the probe where D3D12Core.dll is absent must still produce the
         # backend's explanation, because an executable that exports D3D12SDKVersion
         # has no inbox fallback: without it the device simply never opens.
-        add_test(NAME zen_agility_missing_runtime
-                 COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_d3d12_agility_probe>
-                         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/agility_missing_runtime.cmake)
-        # 77 is the driver's "no D3D12.1 adapter" verdict: the positive control cannot
-        # run there, and a GPU-less machine must not report the packaging check as passed.
-        set_tests_properties(zen_agility_missing_runtime PROPERTIES
-          LABELS "d3d12;packaging" TIMEOUT 180
-          SKIP_RETURN_CODE 77)
+        # Registered only where cmake_language(EXIT) exists: the script's skip path needs
+        # it to report 77, and on older CMake a skipped run would exit 0 and pass.
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
+          add_test(NAME zen_agility_missing_runtime
+                   COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_d3d12_agility_probe>
+                           -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/agility_missing_runtime.cmake)
+          # 77 is the driver's "no D3D12.1 adapter" verdict: the positive control cannot
+          # run there, and a GPU-less machine must not report the check as passed.
+          set_tests_properties(zen_agility_missing_runtime PROPERTIES
+            LABELS "d3d12;packaging" TIMEOUT 150
+            SKIP_RETURN_CODE 77)
+        else()
+          message(STATUS "zen_agility_missing_runtime needs CMake 3.29+ (cmake_language(EXIT)); "
+                         "not registered on ${CMAKE_VERSION}")
+        endif()
         # Both harnesses exit 77 when no D3D12.1 device is available, and
         # SKIP_RETURN_CODE turns that into ctest "Skipped" rather than a green PASS,
         # so a machine without the hardware cannot report this suite as verified.
@@ -596,6 +611,13 @@ if(ZEN_BUILD_TESTS)
   # D3D12 build's backend auto-opt-in must not route them to the device kernel:
   # pin the backend off, exactly as the d3d12_* parity suites pin it on.
   set_tests_properties(zen_core_tests PROPERTIES TIMEOUT 600 ENVIRONMENT "ZEN_BACKEND=cpu")
+  if(ZEN_BUILD_D3D12)
+    add_test(NAME zen_core_tests_d3d12 COMMAND zen_core_tests)
+    set_tests_properties(zen_core_tests_d3d12 PROPERTIES
+      LABELS "d3d12;quant;parity" TIMEOUT 600
+      ENVIRONMENT "ZEN_BACKEND=d3d12;ZEN_D3D12_GEMM_I8=0"
+      SKIP_RETURN_CODE 77)
+  endif()
   add_executable(zen_q35_incremental_tests tests/q35_incremental_tests.cpp)
   target_link_libraries(zen_q35_incremental_tests PRIVATE zen_model_adapters)
   add_executable(zen_q8_1_layout_tests tests/q8_1_layout_tests.cpp)

@@ -53,9 +53,11 @@
 //
 // Measurement switches (all default 0, only read by dxc -D so a compiled-out probe
 // costs nothing):
-//   I8_ABLATE_NO_GLOBAL=1  lane-varying values instead of the weight/activation loads
-//   I8_ABLATE_NO_LDS=1     lane-varying values instead of the shared-memory reads
-//   I8_ABLATE_FEWER_DOTS=1 one dot per four (wrong results on purpose)
+//   I8_ABLATE_NO_GLOBAL=1   lane-varying values instead of the weight/activation loads
+//   I8_ABLATE_NO_XLOAD=1    lane-varying values instead of the activation loads only
+//   I8_ABLATE_NO_LDS=1      lane-varying values instead of the shared-memory reads
+//   I8_ABLATE_FEWER_DOTS=1  one dot per four (wrong results on purpose)
+//   I8_ABLATE_NO_EPILOGUE=1 accumulate the raw dot, no per-block scale pair
 // Each is a probe, never shipped. The mid-file redefinitions used to silently
 // override the command line (the compiler warned "macro redefined" and the probe
 // measured nothing); they are guarded with #if !defined now.
@@ -69,6 +71,28 @@
 #if !defined(I8_ABLATE_NO_GLOBAL)
 #define I8_ABLATE_NO_GLOBAL 0
 #endif
+#if !defined(I8_ABLATE_NO_XLOAD)
+#define I8_ABLATE_NO_XLOAD 0
+#endif
+#if !defined(I8_ABLATE_NO_EPILOGUE)
+#define I8_ABLATE_NO_EPILOGUE 0
+#endif
+// K splits per row tile: 1 (default) is the single-pass kernel. The split build is a
+// separate PSO (q8_0_gemm_i8_split.hlsl) and writes one partial tile per split, which
+// q8_0_gemm_i8_reduce sums in split order.
+#if !defined(I8_KSPLITS)
+#define I8_KSPLITS 1
+#endif
+
+// I8_PREQUANT=1: the activations arrive already quantised - int8 blocks plus one fp32
+// scale per (token, 32-column block) - written once by q8_0_gemm_i8_prep.hlsl, instead of
+// fp32 that every row block re-loads and re-quantises. The prep pass mirrors this kernel's
+// arithmetic exactly, so the bits are unchanged while the activation stream a workgroup
+// reads drops from 4 bytes to 1 per element (16.8 MB -> 4.2 MB at T=512 for ffn-down).
+// Built as its own PSO: q8_0_gemm_i8_pq.hlsl.
+#if !defined(I8_PREQUANT)
+#define I8_PREQUANT 0
+#endif
 
 cbuffer GemmParams : register(b0)
 {
@@ -81,6 +105,12 @@ cbuffer GemmParams : register(b0)
 ByteAddressBuffer         qbuf   : register(t0);  // 32 raw bytes per Q8_0 block
 StructuredBuffer<float>   sbuf   : register(t1);  // one fp32 scale per weight block
 ByteAddressBuffer         xraw   : register(t2);  // [token][columns] float32
+#if I8_PREQUANT
+// [token][columns] int8, then one fp32 scale per (token, 32-column block) starting at
+// token_count * columns: the layout q8_0_gemm_i8_prep.hlsl writes. Bound as the u1 root
+// UAV so the prep dispatch's writes need no state transition, only a UAV barrier.
+RWByteAddressBuffer       xprep  : register(u1);
+#endif
 RWStructuredBuffer<float> yvec   : register(u0);  // [token][rows]
 
 #define TS 64u                     // tokens per subtile
@@ -113,6 +143,11 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint row0 = gid.x * RM;
     const uint tok0 = gid.y * TM;
     const uint cols = blocks_per_row * 32u;
+    // Split-K: group z owns blocks [k_begin, k_end) of the row. With I8_KSPLITS == 1
+    // that is the whole row for the single group, so the plain kernel keeps its
+    // original loop bounds.
+    const uint k_begin = (blocks_per_row * gid.z) / I8_KSPLITS;
+    const uint k_end = (blocks_per_row * (gid.z + 1u)) / I8_KSPLITS;
 
     // Weights: thread t stages row (t >> 1), 16 bytes of it - two threads cover one
     // 32-byte block, so the load is a 16-byte vector and consecutive threads read
@@ -162,15 +197,20 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 #else
     if (w_ok)
     {
-        wp = qbuf.Load<uint4>(w_base_va);
-        wscale = sbuf[s_base];
+        wp = qbuf.Load<uint4>(w_base_va + k_begin * 32u);
+        wscale = sbuf[s_base + k_begin];
     }
 #endif
 
-    for (uint b = 0; b < blocks_per_row; ++b)
+    // Prequant only: the fp32 activations are a quarter of the buffer away from the
+    // scales in the same allocation, so one binding covers both.
+    const uint xact_bytes = token_count * cols;
+
+    for (uint b = k_begin; b < k_end; ++b)
     {
         // ---- activations: one global read of this block's 32 floats per subtile,
         // kept in registers for both the maximum and the quantisation.
+#if !I8_PREQUANT
         float xv[2][8];
         [unroll]
         for (uint s = 0; s < 2; ++s)
@@ -185,7 +225,7 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             {
                 continue;
             }
-#if I8_ABLATE_NO_GLOBAL
+#if I8_ABLATE_NO_GLOBAL || I8_ABLATE_NO_XLOAD
             xv[s][0] = 0.25f + b; xv[s][1] = 0.5f;  xv[s][2] = 0.75f;     xv[s][3] = 1.0f;
             xv[s][4] = 1.25f;     xv[s][5] = 1.5f;  xv[s][6] = 1.75f;     xv[s][7] = 2.0f + tid + s;
 #else
@@ -216,12 +256,13 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             amax[s] = max(m0, WaveReadLaneAt(m0, lane ^ 2u));
             inv[s] = amax[s] > 0.0f ? 127.0f / amax[s] : 0.0f;
         }
+#endif
 
         // ---- prefetch block b + 1 before anything blocks on the current block.
         uint4 wp_next = wp;
         float wscale_next = wscale;
 #if !I8_ABLATE_NO_GLOBAL
-        if (b + 1u < blocks_per_row && w_ok)
+        if (b + 1u < k_end && w_ok)
         {
             wp_next = qbuf.Load<uint4>(w_base_va + (b + 1u) * 32u);
             wscale_next = sbuf[s_base + b + 1u];
@@ -240,6 +281,24 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         for (uint s = 0; s < 2; ++s)
         {
             const uint xt = x_stok + s * TS;
+            const uint tok = x_tok0 + s * TS;
+#if I8_PREQUANT
+            // Already quantised by the prep pass: 8 bytes of int8 and the block scale.
+            uint xq0 = 0u;
+            uint xq1 = 0u;
+            float xs_here = 0.0f;
+            if (tok < token_count)
+            {
+                const uint qb = tok * cols + b * 32u + x_scol;
+                xq0 = xprep.Load<uint>(qb);
+                xq1 = xprep.Load<uint>(qb + 4u);
+                xs_here = asfloat(xprep.Load<uint>(xact_bytes +
+                                                   (tok * blocks_per_row + b) * 4u));
+            }
+            xsc[xt] = xs_here;
+            xs[x_g0 + 0u][xt] = xq0;
+            xs[x_g0 + 1u][xt] = xq1;
+#else
             xsc[xt] = amax[s] > 0.0f ? amax[s] / 127.0f : 0.0f;
             uint xq0 = 0u;
             uint xq1 = 0u;
@@ -253,6 +312,7 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             xs[x_g0 + 0u][xt] = xq0;
             xs[x_g0 + 1u][xt] = xq1;
+#endif
         }
 
         GroupMemoryBarrierWithGroupSync();
@@ -310,11 +370,18 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             [unroll]
             for (uint i = 0; i < 8; ++i)
             {
+#if I8_ABLATE_NO_EPILOGUE
+                acc[s][i][0] += (float)dot[i][0];
+                acc[s][i][1] += (float)dot[i][1];
+                acc[s][i][2] += (float)dot[i][2];
+                acc[s][i][3] += (float)dot[i][3];
+#else
                 const float wsc_i = wsc[r_base + i];
                 acc[s][i][0] += (float)dot[i][0] * (wsc_i * xsc[tb + 0u]);
                 acc[s][i][1] += (float)dot[i][1] * (wsc_i * xsc[tb + 1u]);
                 acc[s][i][2] += (float)dot[i][2] * (wsc_i * xsc[tb + 2u]);
                 acc[s][i][3] += (float)dot[i][3] * (wsc_i * xsc[tb + 3u]);
+#endif
             }
         }
 
@@ -324,7 +391,9 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         wscale = wscale_next;
     }
 
-    // acc[s][i][j] is row r_base+i, token (t_base+j) within subtile s.
+    // acc[s][i][j] is row r_base+i, token (t_base+j) within subtile s. A split build
+    // writes its partial tile into the [split][token][row] region instead of y.
+    const uint out_base = (I8_KSPLITS > 1u) ? (gid.z * token_count * rows) : 0u;
     [unroll]
     for (uint s = 0; s < 2; ++s)
     {
@@ -342,7 +411,7 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 const uint tok = tok0 + s * TS + t_base + j;
                 if (tok < token_count)
                 {
-                    yvec[tok * rows + row] = acc[s][i][j];
+                    yvec[out_base + tok * rows + row] = acc[s][i][j];
                 }
             }
         }

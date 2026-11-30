@@ -3,12 +3,14 @@
 # shipping without the runtime breaks the backend.
 #
 # Phase 1 copies the probe into a directory holding nothing else and requires the
-# backend's own explanation plus its documented failure exit code. Phase 2 runs the same
-# probe where the build staged the runtime: it must come up cleanly and must NOT print
-# the diagnostic, or that message would be telling us nothing.
+# backend's own explanation plus its failure exit code. Phase 2 runs the same probe where
+# the build staged the runtime: it must come up cleanly and must NOT print the diagnostic,
+# or that message would be telling us nothing.
 #
-# A machine with no D3D12.1 adapter cannot run phase 2. That skips (77) rather than
-# failing, unless the runtime is staged and unreadable, which is a staging fault.
+# 3.29 is required for cmake_language(EXIT), the only way a script can report skip (77);
+# below it the skip path would return 0 and report an unverified packaging check as
+# passed. CMakeLists.txt only registers this test where the command exists.
+cmake_minimum_required(VERSION 3.29)
 
 if(NOT DEFINED EXE)
     message(FATAL_ERROR "EXE must name the probe executable")
@@ -36,10 +38,12 @@ if(NOT "${rc}" STREQUAL "1")
     message(FATAL_ERROR "expected the probe's failure exit code 1, got rc=${rc}; output:\n${text}")
 endif()
 
+# The version itself is not asserted: hard-coding 722 broke on the next Agility bump,
+# and what matters is that the diagnosis names the SDK version it could not find.
 foreach(needle
         "D3D12 BACKEND UNAVAILABLE"
         "No readable D3D12Core.dll beside it"
-        "D3D12SDKVersion=722")
+        "D3D12SDKVersion=[0-9]+")
     if(NOT text MATCHES "${needle}")
         message(FATAL_ERROR "diagnostic missing \"${needle}\"; output:\n${text}")
     endif()
@@ -70,8 +74,5 @@ elseif(ptext MATCHES "No readable D3D12Core.dll")
 else()
     # Device unavailable: an environment fact, not a packaging fault.
     message(STATUS "SKIP positive control: no D3D12.1 device on this machine (rc=${prc})")
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
-        cmake_language(EXIT 77)
-    endif()
-    return()
+    cmake_language(EXIT 77)
 endif()

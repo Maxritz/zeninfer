@@ -48,6 +48,10 @@
 #include "q8_0_gemm_fused_cso.h"
 #include "q8_0_gemm_dp4a_cso.h"
 #include "q8_0_gemm_i8_cso.h"
+#include "q8_0_gemm_i8_split_cso.h"
+#include "q8_0_gemm_i8_reduce_cso.h"
+#include "q8_0_gemm_i8_pq_cso.h"
+#include "q8_0_gemm_i8_prep_cso.h"
 #include "q8_0_gemv_dp4a_cso.h"
 #include "quantize_acts_cso.h"
 #include "q8_0_gemv_fp32_cso.h"
@@ -83,8 +87,8 @@ constexpr std::uint32_t kFlashTokensPerWorkgroup = ZEN_FLASH_TOKENS_PER_WORKGROU
 #include "zen/d3d12_backend.h"
 #include "zen/diagnostics.h"
 #if defined(ZEN_HAS_DSTORAGE)
-constexpr std::uint64_t kDstorageComparePasses = 3;
 namespace zen::d3d12 { bool dstorage_compare_host_reads(const wchar_t*, std::uint64_t, std::uint64_t*, std::uint64_t*, std::uint64_t*) noexcept; }
+namespace zen::d3d12 { bool dstorage_read_upload_heap(void*, const wchar_t*, std::uint64_t, std::uint64_t*, std::uint64_t*, std::uint64_t*) noexcept; }
 #endif
 #include "zen/kernels.h"
 
@@ -265,6 +269,14 @@ struct QuantParams {
     std::uint32_t columns;
 };
 
+// Matches q8_0_gemm_i8_prep.hlsl PrepParams: {uint blocks; uint columns; uint tokens;}.
+struct I8PrepParams {
+    std::uint32_t blocks;
+    std::uint32_t columns;
+    std::uint32_t tokens;
+    std::uint32_t reserved;
+};
+
 struct GemmParams {
     std::uint32_t rows;
     std::uint32_t blocks_per_row;
@@ -322,7 +334,6 @@ enum class Comp : int {
 //   41..57      layer-0 op stamps            OPSTAMPS  (kOpStampFirst)
 //   58..62      barrier / drain straddle     OPSTAMPS
 //   70..73      pre-attention bisection      OPSTAMPS  (exploratory, read back)
-//   100         attention norm end (legacy)  TRACE     (unused by the table)
 //   101..111    stage table boundaries       TRACE     (106 unused: gate|up merged)
 //   112         stage table origin           TRACE     (kTableStart)
 //   124..125    whole decode token           TRACE     (kTokenStart/kTokenEnd)
@@ -483,6 +494,18 @@ struct State {
     // Integer-domain prefill GEMM (no dequant, v_dot4_i32_i8). Null when the CSO
     // could not be built (device below Shader Model 6.4); callers fall back.
     ComPtr<ID3D12PipelineState> pso_gemm_i8;
+    // Split-K build of the i8 GEMM plus its reduction, opt-in via
+    // ZEN_D3D12_GEMM_I8_SPLITK. gemm_partials holds [split][token][row] float tiles.
+    ComPtr<ID3D12PipelineState> pso_gemm_i8_split;
+    ComPtr<ID3D12PipelineState> pso_gemm_i8_reduce;
+    // Prequantised-activation build of the i8 kernel and the pass that feeds it.
+    ComPtr<ID3D12PipelineState> pso_gemm_i8_pq;
+    ComPtr<ID3D12PipelineState> pso_gemm_i8_prep;
+    ComPtr<ID3D12Resource> gemm_partials;
+    std::size_t gemm_partials_cap = 0;
+    // ZEN_D3D12_GEMM_I8_PREQUANT staging: [int8 activations][fp32 scale per (token, block)].
+    ComPtr<ID3D12Resource> gemm_xprep;
+    std::size_t gemm_xprep_cap = 0;
 
     // Per-token activation scales for the DP4A GEMM, one float each.
     ComPtr<ID3D12Resource> gemm_xscale;
@@ -571,10 +594,47 @@ struct State {
     std::size_t prefill_res_tokens{}, prefill_res_hidden{};
     float* prefill_out_host{};
     bool prefill_host_valid{true};
+    // ZEN_D3D12_PREFILL_ONE_SUBMIT: consecutive merged prefill layers append to one
+    // command list and share one fence instead of paying a Close/submit/wait per
+    // layer. Measured per-layer fence latency (submit scope minus stamped GPU time,
+    // 16 layers): 125 us at T=64, 168 at T=128, 400 at T=512 - 8-12% of prefill.
+    //
+    // The list can only be carried when nothing the recorded layers read can be
+    // rewritten before they execute, so the per-layer staging that differs between
+    // layers gets its own slab:
+    //   - parameters: identical for a uniform model (rows/widths/token counts do not
+    //     vary by layer), so the shared slot range is reused as-is;
+    //   - the front table (attn norm weight, qk-norm rows, rope tables): the norm
+    //     weight changes every layer, so it needs kBatchSlabs slabs;
+    //   - the residual staging: only layer 0 stages from the host; the chain keeps
+    //     later layers on the device.
+    // Timestamps are skipped while batching: one query heap slot per stage cannot be
+    // read back before the next layer overwrites it, and a per-layer ring would need
+    // a 128-slot ring per layer for a diagnostic only the batched wall time needs.
+    bool batch_open{};
+    std::size_t batch_next_layer{};
+    std::size_t batch_tokens{}, batch_hidden{};
+    // Slabs handed out in the open list. The ring may not wrap while the list is
+    // unexecuted: the layer that would reuse slab 0 writes it at record time, before the
+    // layer already recorded against it has read it.
+    std::size_t batch_used_layers{};
     // Per-stage GPU time inside the merged prefill submission (TRACE=1 only): the layer
     // bracket said how long a layer took, not where the time went.
+    //
+    // These cover ONE prefill pass and are reset when a pass stamps its layer 0. They used
+    // to be process-lifetime totals: a run that warms up at T=16 and then benchmarks at
+    // T=128 accumulated 16 + 48 layers and printed layers=64 for a 16-layer model, with the
+    // mean blending two token counts. Multiplying such a mean by the model depth is then
+    // off by the number of passes, which is what made the absolute column read ~5x too
+    // large against the prefill wall.
     std::uint64_t stage_us[10]{};
     std::uint64_t stage_layers{};
+    // The layer's own bracket (stamps 0..1) and the host time it cost, summed over the same
+    // pass: the marker deltas must tile the bracket, and the bracket must fit inside the
+    // host time, so the table can be reconciled against the wall instead of trusted.
+    std::uint64_t stage_bracket_us{};
+    std::uint64_t stage_host_us{};
+    std::uint32_t stage_tokens{};  // token count of the pass being described
     ComPtr<ID3D12Resource> front_tab;
     void* front_tab_cpu{};
     std::size_t front_tab_cap{};
@@ -615,6 +675,22 @@ struct State {
     ComPtr<ID3D12Resource> ts_read;
     std::uint64_t ts_freq{};
 
+    // Three-way host split of one prefill layer submission (ZEN_D3D12_TRACE=1): the
+    // cost of recording the list, of handing it to the queue, and of waiting for it to
+    // retire. Kept apart so the dominant term names its own fix -- a long record wants
+    // fewer root-parameter writes, a long submit wants fewer lists, a long wait wants
+    // fewer submissions or faster kernels.
+    std::uint64_t last_record_us{};
+    std::uint64_t last_submit_us{};
+    std::uint64_t last_wait_us{};
+    std::uint64_t last_signal_us{};
+
+    // Weight bytes actually recorded into the current submission. The decode bandwidth
+    // line used to divide a literal 1.31 GB by the stamped window, which assumed the LM
+    // head travels in the same submission as the layers. Counting the bytes the queue was
+    // actually given is the only way to check that assumption.
+    std::uint64_t sub_bytes{};
+
     // Per-component trace accumulators (ZEN_D3D12_TRACE=1).
     struct CompStat {
         std::uint64_t ops{};
@@ -626,14 +702,10 @@ struct State {
     Comp current_comp{Comp::Projections};
 
     std::unordered_map<const void*, WeightEntry> weights;
-    // Fused QKV / gate-up tables are part of the residency, not a function-static cache:
-    // a per-tensor release, a budget eviction and shutdown all have to drop them with the
-    // ordinary weights, or the device memory and its accounting outlive the model.
     std::map<const std::uint8_t*, FusedMat> fused_mats;
     std::uint64_t weight_bytes{};
-    // Bumped whenever residency is cleared. A fused-table build that an eviction
-    // interrupted compares it and discards the pointers it had collected.
     std::uint64_t residency_generation{};
+
 };
 
 void clear_residency(State& s) {
@@ -1011,6 +1083,17 @@ bool gemm_rt_enabled() {
     const char* e = std::getenv("ZEN_D3D12_GEMM_RT");
     return e && e[0] == '1';
 }
+
+// Prequantised-activation i8 GEMM: ZEN_D3D12_GEMM_I8_PREQUANT=1 has one pass derive the
+// per-(token, 32-column) int8 activation blocks and scales, which the i8 kernel then
+// reads instead of re-loading and re-quantising the fp32 slab in every row tile
+// (16.8 MB -> 4.2 MB at T=512 for ffn-down). The prep pass mirrors the kernel's
+// arithmetic, so the bits are unchanged; zen_d3d12_gemm_parity and the cross-build
+// fingerprints gate that. Default OFF: the inline-quantise kernel stays the default.
+bool gemm_i8_prequant_enabled() {
+    const char* e = std::getenv("ZEN_D3D12_GEMM_I8_PREQUANT");
+    return e && e[0] == '1';
+}
 bool gemm_fused_enabled() {
     const char* e = std::getenv("ZEN_D3D12_GEMM_FUSED");
     return e && e[0] == '1';
@@ -1143,6 +1226,51 @@ D3D12_RESOURCE_STATES upload_heap_state() {
 // has always used and DXGI's live local budget. The query runs on demand rather than
 // behind a refresh interval: it is a few microseconds against a load that spends 325 ms
 // uploading 1.3 GB, and "what may we commit right now" is only useful fresh.
+// Test knobs for the budget. On a large card the model never reaches the eviction path,
+// so the CLEAR branches and ensure_fused_mat's budget decline would stay unexecuted:
+//   ZEN_D3D12_RESIDENCY_BUDGET_MB=<n>   pin the budget to an absolute size (decimals
+//                                       allowed: a fused table is a fraction of a MB)
+//   ZEN_D3D12_RESIDENCY_PERCENT=<0.01-100> scale the heap/live budget (default 80);
+//                                          fractional percentages are supported for tests
+// A malformed or out-of-range value is ignored rather than clamped: a budget of zero
+// would refuse every upload and read as a device fault instead of a test setting.
+std::uint64_t residency_budget_override() {
+    static const std::uint64_t fixed = [] {
+        const char* e = std::getenv("ZEN_D3D12_RESIDENCY_BUDGET_MB");
+        if (!e || !e[0]) return std::uint64_t(0);
+        char* end = nullptr;
+        const double mb = std::strtod(e, &end);
+        if (end == e || (end && *end) || !(mb > 0.0)) return std::uint64_t(0);
+        const double bytes = mb * 1048576.0;
+        if (bytes >= double(std::numeric_limits<std::uint64_t>::max())) return std::uint64_t(0);
+        return static_cast<std::uint64_t>(bytes);
+    }();
+    return fixed;
+}
+
+std::uint32_t residency_budget_percent_basis_points() {
+    // Basis points preserve fractional percentages while keeping the budget
+    // calculation in integer arithmetic: 0.1% == 10 basis points.
+    static const std::uint32_t basis_points = [] {
+        const char* e = std::getenv("ZEN_D3D12_RESIDENCY_PERCENT");
+        if (!e || !e[0]) return static_cast<std::uint32_t>(kVRAMBudgetPercent * 100);
+        char* end = nullptr;
+        const double percent = std::strtod(e, &end);
+        if (end == e || (end && *end) || !(percent >= 0.01) || percent > 100.0)
+            return static_cast<std::uint32_t>(kVRAMBudgetPercent * 100);
+        return static_cast<std::uint32_t>(percent * 100.0 + 0.5);
+    }();
+    return basis_points;
+}
+
+// Overflow-safe admission check shared by per-tensor, K-quant and fused residency.
+// A single allocation larger than the whole budget is never made admissible by clearing
+// the current map; reject it before evicting anything.
+bool residency_would_exceed(std::uint64_t resident, std::uint64_t incoming,
+                            std::uint64_t budget) noexcept {
+    return incoming > budget || resident > budget - incoming;
+}
+
 std::uint64_t residency_budget(State& s) {
     if (s.adapter3) {
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
@@ -1151,10 +1279,14 @@ std::uint64_t residency_budget(State& s) {
             s.adapter.local_usage = info.CurrentUsage;
         }
     }
+    // Query first even under an override, so the adapter line still reports what the
+    // driver says; the override only decides the number residency is measured against.
+    if (const std::uint64_t fixed = residency_budget_override()) return fixed;
+    const std::uint64_t basis_points = residency_budget_percent_basis_points();
     const std::uint64_t heap = s.adapter.dedicated_vram
-        ? s.adapter.dedicated_vram / 100 * kVRAMBudgetPercent : 0;
+        ? s.adapter.dedicated_vram / 10000 * basis_points : 0;
     const std::uint64_t live = s.adapter.local_budget
-        ? s.adapter.local_budget / 100 * kVRAMBudgetPercent : 0;
+        ? s.adapter.local_budget / 10000 * basis_points : 0;
     if (!heap) return live;
     if (!live) return heap;
     return std::min(heap, live);
@@ -1477,35 +1609,57 @@ void print_trace_report() {
         }
     }
     if (s.trace && s.ts_read) {
-        // Rows exist only where a boundary separates real work. gate/up share one
-        // dispatch, and the attn-norm/qkv-gemm pair is one marker interval (see the
-        // comment at the accumulation site), so both are single rows.
+        // Marker intervals, not kernel times: gate|up and attn-norm|qkv share a dispatch boundary with no separable split, so each prints as one row.
         static const char* const kStage[10] = {"attn-norm+qkv", "qk-norm", "rope",
                                                "kv-append",    "flash",   "ffn-pre",
                                                "ffn-gate+up",  "ffn-silu", "ffn-down",
                                                "ffn-addn"};
-        std::uint64_t tot = 0;
-        for (int i = 0; i < 10; ++i) tot += s.stage_us[i];
-        // These rows are marker intervals between stamps, not kernel times.
-        std::printf("     prefill layer stages        us/layer    share  (layers=%llu)",
-                    (unsigned long long)s.stage_layers);
-        std::cout << std::endl;
-        for (int i = 0; i < 10; ++i) {
-            const double per = static_cast<double>(s.stage_us[i]) /
-                               static_cast<double>(s.stage_layers);
-            const double share = tot ? 100.0 * static_cast<double>(s.stage_us[i]) /
-                                           static_cast<double>(tot)
-                                     : 0.0;
-            std::printf("     %-16s %9.1f %7.1f%%", kStage[i], per, share);
+        if (!s.stage_layers) {
+            // Carried lists (ZEN_D3D12_PREFILL_ONE_SUBMIT) return before the stage split,
+            // so there is nothing to divide by rather than a zero-layer table.
+            std::printf("     prefill layer stages        none - carried lists do not resolve"
+                        " the stage table");
+            std::cout << std::endl;
+        } else {
+            std::uint64_t tot = 0;
+            for (int i = 0; i < 10; ++i) tot += s.stage_us[i];
+            const double layers = static_cast<double>(s.stage_layers);
+            std::printf("     prefill layer stages        us/layer    share"
+                        "  (layers=%llu tokens=%u)",
+                        (unsigned long long)s.stage_layers,
+                        static_cast<unsigned>(s.stage_tokens));
+            std::cout << std::endl;
+            for (int i = 0; i < 10; ++i) {
+                const double per = static_cast<double>(s.stage_us[i]) / layers;
+                const double share = tot ? 100.0 * static_cast<double>(s.stage_us[i]) /
+                                               static_cast<double>(tot)
+                                         : 0.0;
+                std::printf("     %-16s %9.1f %7.1f%%", kStage[i], per, share);
+                std::cout << std::endl;
+            }
+            std::printf("     %-16s %9.1f", "layer total",
+                        static_cast<double>(tot) / layers);
+            std::cout << std::endl;
+            // The rows above must tile the layer's stamped bracket, and the bracket must
+            // fit inside the host time the layer cost (record + submit + wait). layers *
+            // layer host is the slice of the prefill wall these layer calls account for;
+            // anything beyond it ran outside the layer calls (setup, first-touch, KV).
+            const double bracket = static_cast<double>(s.stage_bracket_us) / layers;
+            const double host = static_cast<double>(s.stage_host_us) / layers;
+            std::printf("     %-16s %9.1f %7.1f%%", "layer bracket", bracket,
+                        bracket > 0.0 ? 100.0 * static_cast<double>(tot) / layers / bracket
+                                      : 0.0);
+            std::cout << std::endl;
+            std::printf("     %-16s %9.1f", "layer host", host);
+            std::cout << std::endl;
+            std::printf("     %-16s %9.1f", "host - bracket", host - bracket);
+            std::cout << std::endl;
+            std::printf("     %-16s %9.1f  (%llu layers x host; the rest of the prefill wall"
+                        " - lm head, logits copy, setup - is outside the layer calls)",
+                        "layers, total", host * layers,
+                        (unsigned long long)s.stage_layers);
             std::cout << std::endl;
         }
-        std::printf("     %-16s %9.1f", "layer total",
-                    static_cast<double>(tot) / static_cast<double>(s.stage_layers));
-        std::cout << std::endl;
-        // s.stage_layers counts the layers of the last stamped pass, while the
-        // component wait totals span every submission, so the two are not divided
-        // here: the stage table is GPU time per layer, the component table is the
-        // fence side, and mixing them would invent an overhead figure.
     }
     std::cout.flush();
 }
@@ -1513,10 +1667,26 @@ void print_trace_report() {
 bool wait_gpu(State& s);
 
 bool wait_gpu(State& s) {
+    // Signal is queue-acceptance cost, not GPU cost: it belongs with the submit, and
+    // keeping it out of the wait is what makes the three-way layer split add up.
+    const auto signal_start = std::chrono::steady_clock::now();
     const std::uint64_t value = ++s.fence_value;
     if (FAILED(s.queue->Signal(s.fence.Get(), value))) {
         return false;
     }
+    s.last_signal_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - signal_start)
+            .count());
+    const auto wait_start = std::chrono::steady_clock::now();
+    // Both success paths must stamp the wait: the spin returns straight out of the loop
+    // as soon as the fence retires, which on a deep prefill queue is the common path.
+    const auto wait_done = [&s, &wait_start] {
+        s.last_wait_us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - wait_start)
+                .count());
+    };
     if (s.fence->GetCompletedValue() < value) {
         // A decode-sized dispatch retires in tens of microseconds, while the
         // SetEventOnCompletion/WaitForSingleObject round trip alone costs more
@@ -1526,6 +1696,7 @@ bool wait_gpu(State& s) {
         QueryPerformanceCounter(&started);
         for (;;) {
             if (s.fence->GetCompletedValue() >= value) {
+                wait_done();
                 return true;
             }
             _mm_pause();
@@ -1554,6 +1725,7 @@ bool wait_gpu(State& s) {
         dump_live_ranges(s);
         return false;
     }
+    wait_done();
     return true;
 }
 
@@ -1566,15 +1738,20 @@ bool execute_and_wait(State& s) {
     ID3D12CommandList* lists[] = {s.list.Get()};
     ++s.stats.submits;
     s.queue->ExecuteCommandLists(1, lists);
-    s.stats.queue_us += static_cast<std::uint64_t>(
+    const std::uint64_t exec_us = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - queue_start)
             .count());
+    s.stats.queue_us += exec_us;
 
     const auto fence_start = std::chrono::steady_clock::now();
     if (!wait_gpu(s)) {
         return false;
     }
+    // Submit is the queue half of the hand-off: the ExecuteCommandLists call plus the
+    // Signal that wait_gpu issued. The fence block that follows is timed separately by
+    // wait_gpu, so record + submit + wait tile the layer's host time exactly once.
+    s.last_submit_us = exec_us + s.last_signal_us;
     const std::uint64_t waited = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - fence_start)
@@ -1997,6 +2174,14 @@ bool init_locked(State& s) {
                                 zen_dx12_shaders::kQ8_0GemmDp4aCsoSize);
     s.pso_gemm_i8 = build_pso(s, zen_dx12_shaders::kQ8_0GemmI8Cso,
                               zen_dx12_shaders::kQ8_0GemmI8CsoSize);
+    s.pso_gemm_i8_split = build_pso(s, zen_dx12_shaders::kQ8_0GemmI8SplitCso,
+                                    zen_dx12_shaders::kQ8_0GemmI8SplitCsoSize);
+    s.pso_gemm_i8_reduce = build_pso(s, zen_dx12_shaders::kQ8_0GemmI8ReduceCso,
+                                     zen_dx12_shaders::kQ8_0GemmI8ReduceCsoSize);
+    s.pso_gemm_i8_pq = build_pso(s, zen_dx12_shaders::kQ8_0GemmI8PqCso,
+                                 zen_dx12_shaders::kQ8_0GemmI8PqCsoSize);
+    s.pso_gemm_i8_prep = build_pso(s, zen_dx12_shaders::kQ8_0GemmI8PrepCso,
+                                   zen_dx12_shaders::kQ8_0GemmI8PrepCsoSize);
     s.pso_addn = build_pso(s, zen_dx12_shaders::kAddnCso, zen_dx12_shaders::kAddnCsoSize);
     s.pso_flash_attn = build_pso(s, zen_dx12_shaders::kFlashAttnCso, zen_dx12_shaders::kFlashAttnCsoSize);
     s.pso_flash_tile = build_pso(s, zen_dx12_shaders::kFlashAttnTileCso,
@@ -2519,6 +2704,9 @@ bool reserve_scratch(State& s, std::size_t x_bytes, std::size_t y_bytes) {
     return true;
 }
 
+// DirectStorage file measurements live in dstorage_loader.cpp and are never used by
+// upload_weights(): its source remains the mapped model file.
+
 // Upload a Q8_0 matrix, repacking every 34-byte block into an aligned quant stream
 // plus a separate fp32 scale stream.
 bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
@@ -2534,7 +2722,19 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
     // a machine where another application already holds VRAM, admitting up to the heap
     // size would put these buffers in memory the driver then has to page out.
     if (const std::uint64_t budget = residency_budget(s)) {
-        if (s.weight_bytes + quant_bytes + scale_bytes > budget) {
+        const std::uint64_t incoming = quant_bytes + scale_bytes;
+        if (incoming > budget) {
+            ++s.stats.residency_rejections;
+            if (s.trace) {
+                std::printf("[d3d12] residency REJECT: tensor=%llu MB exceeds budget=%llu MB; "
+                            "caller falls back to CPU\n",
+                            static_cast<unsigned long long>(incoming >> 20),
+                            static_cast<unsigned long long>(budget >> 20));
+                std::fflush(stdout);
+            }
+            return false;
+        }
+        if (residency_would_exceed(s.weight_bytes, incoming, budget)) {
             if (s.trace) {
                 std::printf("[d3d12] residency CLEAR: model=%llu MB need=%llu MB budget=%llu MB "
                             "(local_budget=%llu MB in_use=%llu MB) entries=%zu\n",
@@ -2546,6 +2746,10 @@ bool upload_weights(State& s, const std::uint8_t* weights, std::size_t rows,
                             s.weights.size());
                 std::fflush(stdout);
             }
+            // Counted before the clear: every budget-forced eviction is one full
+            // re-upload of everything the next layer needs, which is the cost this
+            // counter exists to make visible.
+            ++s.stats.residency_clears;
             clear_residency(s);  // log regrowth after evicting per-tensor and fused weights
         }
         if (quant_bytes + scale_bytes > budget) {
@@ -2694,8 +2898,22 @@ WeightEntry* lookup_kquant_weights(State& s, const std::uint8_t* weights,
     const std::size_t block_bytes = (kind == 1u) ? 24u : ((kind == 6u) ? 216u : ((kind == 5u) ? 176u : 144u));
     const std::size_t bytes = rows * (columns / block_elems) * block_bytes;
     if (const std::uint64_t budget = residency_budget(s)) {
-        if (bytes > budget) return nullptr;
-        if (s.weight_bytes > budget - bytes) {
+        if (bytes > budget) {
+            ++s.stats.residency_rejections;
+            if (s.trace) {
+                std::printf("[d3d12] residency REJECT: K-quant tensor=%llu MB exceeds budget=%llu MB; "
+                            "caller falls back to CPU\n",
+                            static_cast<unsigned long long>(bytes >> 20),
+                            static_cast<unsigned long long>(budget >> 20));
+                std::fflush(stdout);
+            }
+            return nullptr;
+        }
+        if (residency_would_exceed(s.weight_bytes, bytes, budget)) {
+            // Counted before the clear: every budget-forced eviction is one full
+            // re-upload of everything the next layer needs, which is the cost this
+            // counter exists to make visible.
+            ++s.stats.residency_clears;
             clear_residency(s);  // log regrowth after evicting per-tensor and fused weights
         }
     }
@@ -2811,7 +3029,10 @@ FusedMat* ensure_fused_mat(
     // where a paging stall would be paid by every later token, so it takes the same
     // budget rule. Returning null sends the caller back to the per-op weights.
     if (const std::uint64_t budget = residency_budget(s)) {
-        if (s.weight_bytes + total > budget) return nullptr;
+        if (s.weight_bytes + total > budget) {
+            ++s.stats.fused_mat_budget_skips;  // caller falls back to the per-op weights
+            return nullptr;
+        }
     }
 
     FusedMat mk;
@@ -3174,6 +3395,32 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     // Integer-domain kernel: raw weights, dp4a, block-level scales. Outranks the fp32
     // tiles whenever the CSO exists (Shader Model 6.4+).
     const bool use_i8 = !dp4a && gemm_i8_enabled() && s.pso_gemm_i8 != nullptr;
+    // Split-K: the i8 tile re-reads its activation slab once per row tile, and at
+    // K = 8192 that slab is 4 MB per token tile, so it no longer stays resident and the
+    // activation stream runs at VRAM latency (removing those loads alone took ffn_down
+    // from 3.3 ms to 0.47 ms at T=512). Splitting K gives each workgroup a quarter of
+    // the row, i.e. a 1 MB slab, and sums the partials afterwards. Opt-in:
+    // ZEN_D3D12_GEMM_I8_SPLITK=<2..8>. Only this single-GEMM path is split (the batched
+    // and prefill-plan dispatches are not), so while the flag is on gemm_batch parity
+    // cross-checks see the ~4e-5 difference between the two summation orders. Four
+    // splits measured slower than two (0.89 vs 0.49 ms). The threshold is 512 and not
+    // lower because T=256 is already the fast side of the collapse - ffn_down there is
+    // 0.272/0.282 ms unsplit against 0.310/0.317 split, and only T=512 goes from
+    // 2.27/2.64 ms (spread 27-34%) to 0.485/0.509 (spread 2-4%).
+    static const std::uint32_t i8_splitk = [] {
+        const char* e = std::getenv("ZEN_D3D12_GEMM_I8_SPLITK");
+        const long v = e ? std::strtol(e, nullptr, 10) : 0L;
+        return (v >= 2 && v <= 8) ? static_cast<std::uint32_t>(v) : 0u;
+    }();
+    const bool use_split = use_i8 && i8_splitk > 1u && tokens >= 512 &&
+                           s.pso_gemm_i8_split && s.pso_gemm_i8_reduce;
+    // Prequantised activations: a separate pass derives the per-(token, 32-column) int8
+    // blocks and their scales once per call, and the i8 kernel then reads 1 byte per
+    // element instead of the fp32 slab it would re-load and re-quantise in every row
+    // tile (16.8 MB -> 4.2 MB at T=512 for ffn-down). The prep pass mirrors the kernel's
+    // arithmetic exactly, so the bits do not change. Opt-in: ZEN_D3D12_GEMM_I8_PREQUANT=1.
+    const bool use_pq = use_i8 && !use_split && gemm_i8_prequant_enabled() &&
+                        s.pso_gemm_i8_pq && s.pso_gemm_i8_prep;
     const bool use_t = !dp4a && !use_i8 && gemm_t_enabled() && s.pso_gemm_t != nullptr;
     const std::uint32_t tile_v2 = use_v3 ? kTokensPerTileV3
                                     : (use_v2 ? kTokensPerTileV2 : kTokensPerTile);
@@ -3187,6 +3434,21 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     const std::size_t y_bytes = tokens * rows * sizeof(float);
     if (!reserve_scratch(s, x_bytes, y_bytes + (dp4a ? xscale_bytes : 0))) {
         return false;
+    }
+    if (use_split) {
+        const std::size_t part_bytes = tokens * rows * i8_splitk * sizeof(float);
+        if (!s.gemm_partials || part_bytes > s.gemm_partials_cap) {
+            s.gemm_partials.Reset();
+            s.gemm_partials = create_buffer(s.device.Get(), part_bytes,
+                                            D3D12_HEAP_TYPE_DEFAULT,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (!s.gemm_partials) {
+                s.gemm_partials_cap = 0;
+                return false;
+            }
+            s.gemm_partials_cap = part_bytes;
+        }
     }
     if (dp4a) {
         // One scale per token: max|x|/127, finer than the per-32-element scale the
@@ -3235,11 +3497,37 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
         }
     }
 
+    std::size_t xprep_act_bytes = 0;
+    if (use_pq) {
+        // int8 activations followed by the per-(token, block) scales in one allocation, so
+        // the kernel reaches both through the u1 root UAV at two offsets.
+        xprep_act_bytes = tokens * columns;
+        const std::size_t total = xprep_act_bytes + tokens * blocks_per_row * sizeof(float);
+        if (!s.gemm_xprep || total > s.gemm_xprep_cap) {
+            s.gemm_xprep.Reset();
+            s.gemm_xprep = create_buffer(s.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT,
+                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (!s.gemm_xprep) {
+                s.gemm_xprep_cap = 0;
+                return false;
+            }
+            s.gemm_xprep_cap = total;
+        }
+        auto* prep = reinterpret_cast<I8PrepParams*>(
+            static_cast<std::uint8_t*>(s.params_cpu) + 512);
+        prep->blocks = static_cast<std::uint32_t>(blocks_per_row);
+        prep->columns = static_cast<std::uint32_t>(columns);
+        prep->tokens = static_cast<std::uint32_t>(tokens);
+    }
+
     auto* params = reinterpret_cast<GemmParams*>(static_cast<std::uint8_t*>(s.params_cpu) + 256);
     params->rows = static_cast<std::uint32_t>(rows);
     params->blocks_per_row = static_cast<std::uint32_t>(blocks_per_row);
     params->token_count = static_cast<std::uint32_t>(tokens);
-    params->tokens_per_tile = tile_v2;
+    // The i8 kernel does not read tokens_per_tile; the split build takes its split
+    // count from there and the reduction reads it back.
+    params->tokens_per_tile = use_split ? i8_splitk : tile_v2;
 
     s.allocator->Reset();
     s.list->Reset(s.allocator.Get(),
@@ -3262,12 +3550,46 @@ bool gemm_locked(State& s, const std::uint8_t* weights, const float* input, floa
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     }
+    if (use_pq) {
+        // One prep dispatch per call, inside the timestamp bracket: the number this call
+        // reports is the whole prequantised path (prep + the rep GEMMs), not the kernel
+        // alone. Activations are read at t2, blocks written at u0, scales at u1.
+        s.list->SetPipelineState(s.pso_gemm_i8_prep.Get());
+        s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress() + 512);
+        s.list->SetComputeRootUnorderedAccessView(5, s.gemm_xprep->GetGPUVirtualAddress());
+        s.list->SetComputeRootUnorderedAccessView(6, s.gemm_xprep->GetGPUVirtualAddress() +
+                                                  xprep_act_bytes);
+        const std::uint32_t prep_threads =
+            static_cast<std::uint32_t>(tokens * blocks_per_row);
+        s.list->Dispatch((prep_threads + 255u) / 256u, 1, 1);
+        uav_barrier(s, s.gemm_xprep.Get());
+        s.list->SetPipelineState(s.pso_gemm_i8_pq.Get());
+        s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress() + 256);
+        s.list->SetComputeRootUnorderedAccessView(6, s.gemm_xprep->GetGPUVirtualAddress());
+        s.list->SetComputeRootUnorderedAccessView(5, s.ybuf->GetGPUVirtualAddress());
+    }
     // The DP4A kernel uses the same 32-row tiling as the fp32 path; only the inner
     // loop differs. Keeping them equal avoids a second dispatch geometry.
     // (v2 uses its own 8-row tiling; dp4a forces v1 tiling.)
     const std::uint32_t rows_per_group = dp4a ? kGemmRowsPerGroup : rpg_v2;
     for (std::size_t rep = 0; rep < reps; ++rep) {
-    if (use_i8) {
+    if (use_split) {
+        // One dispatch per K split, then a UAV barrier and the sum of the partials.
+        s.list->SetPipelineState(s.pso_gemm_i8_split.Get());
+        s.list->SetComputeRootUnorderedAccessView(5, s.gemm_partials->GetGPUVirtualAddress());
+        s.list->Dispatch(static_cast<UINT>((rows + kGemmRowsPerGroupI8 - 1) / kGemmRowsPerGroupI8),
+                         static_cast<UINT>((tokens + kGemmTokensPerTileI8 - 1) /
+                                           kGemmTokensPerTileI8),
+                         i8_splitk);
+        uav_barrier(s, s.gemm_partials.Get());
+        s.list->SetPipelineState(s.pso_gemm_i8_reduce.Get());
+        s.list->SetComputeRootUnorderedAccessView(5, s.ybuf->GetGPUVirtualAddress());
+        s.list->SetComputeRootUnorderedAccessView(6, s.gemm_partials->GetGPUVirtualAddress());
+        const std::uint32_t elements = static_cast<std::uint32_t>(tokens * rows);
+        s.list->Dispatch(static_cast<UINT>((elements + 255u) / 256u), 1, 1);
+        // The next rep overwrites the partials this reduction just read.
+        uav_barrier(s, s.gemm_partials.Get());
+    } else if (use_i8) {
         // Integer kernel tile: 128 rows x 128 tokens, 8x4 accumulators per thread.
         s.list->Dispatch(static_cast<UINT>((rows + kGemmRowsPerGroupI8 - 1) / kGemmRowsPerGroupI8),
                          static_cast<UINT>((tokens + kGemmTokensPerTileI8 - 1) /
@@ -3407,6 +3729,10 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
     // goes through this batch wrapper, so leaving it on the fp32 tile would mean the
     // i8 kernel only ever ran in the parity tool.
     const bool use_i8_b = gemm_i8_enabled() && s.pso_gemm_i8 != nullptr;
+    // Prequantised activations: one prep pass serves every task in this batch, since they
+    // all read the same activation matrix. See gemm_i8_prequant_enabled.
+    const bool use_pq_b = use_i8_b && gemm_i8_prequant_enabled() &&
+                          s.pso_gemm_i8_pq && s.pso_gemm_i8_prep;
     const bool use_t_b = !use_i8_b && gemm_t_enabled() && s.pso_gemm_t != nullptr;
     const bool use_v3_b = !use_t_b && gemm_v3_enabled() && s.pso_gemm_v3 != nullptr;
     const bool use_v2_b = !use_t_b && !use_v3_b && gemm_v2_enabled() && s.pso_gemm_v2 != nullptr;
@@ -3452,6 +3778,29 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
         params->tokens_per_tile = tile_b;
     }
 
+    std::size_t xprep_act_bytes = 0;
+    if (use_pq_b) {
+        // Shared by every task in the batch: same allocation layout as gemm_locked.
+        xprep_act_bytes = tokens * columns;
+        const std::size_t total = xprep_act_bytes + tokens * blocks_per_row * sizeof(float);
+        if (!s.gemm_xprep || total > s.gemm_xprep_cap) {
+            s.gemm_xprep.Reset();
+            s.gemm_xprep = create_buffer(s.device.Get(), total, D3D12_HEAP_TYPE_DEFAULT,
+                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (!s.gemm_xprep) {
+                s.gemm_xprep_cap = 0;
+                return false;
+            }
+            s.gemm_xprep_cap = total;
+        }
+        auto* prep = reinterpret_cast<I8PrepParams*>(
+            static_cast<std::uint8_t*>(s.params_cpu) + 512);
+        prep->blocks = static_cast<std::uint32_t>(blocks_per_row);
+        prep->columns = static_cast<std::uint32_t>(columns);
+        prep->tokens = static_cast<std::uint32_t>(tokens);
+    }
+
     s.allocator->Reset();
     s.list->Reset(s.allocator.Get(),
                   use_i8_b ? s.pso_gemm_i8.Get()
@@ -3462,6 +3811,22 @@ bool gemm_batch_locked(State& s, const float* x, const GemmTask* tasks,
     s.list->SetComputeRootSignature(s.root.Get());
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    }
+    if (use_pq_b) {
+        // One prep pass for the whole batch, inside the timestamp bracket so the reported
+        // time is the prequantised path (prep + every task), not the kernels alone.
+        s.list->SetPipelineState(s.pso_gemm_i8_prep.Get());
+        s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress() + 512);
+        s.list->SetComputeRootShaderResourceView(3, s.xbuf->GetGPUVirtualAddress());
+        s.list->SetComputeRootUnorderedAccessView(5, s.gemm_xprep->GetGPUVirtualAddress());
+        s.list->SetComputeRootUnorderedAccessView(6, s.gemm_xprep->GetGPUVirtualAddress() +
+                                                  xprep_act_bytes);
+        const std::uint32_t prep_threads =
+            static_cast<std::uint32_t>(tokens * blocks_per_row);
+        s.list->Dispatch((prep_threads + 255u) / 256u, 1, 1);
+        uav_barrier(s, s.gemm_xprep.Get());
+        s.list->SetPipelineState(s.pso_gemm_i8_pq.Get());
+        s.list->SetComputeRootUnorderedAccessView(6, s.gemm_xprep->GetGPUVirtualAddress());
     }
     // Each dispatch writes a disjoint y region, so no UAV barrier is needed
     // between them (same reasoning as gemv_batch_locked).
@@ -3903,10 +4268,14 @@ inline FlashKernel flash_kernel_pick(const State& s, std::size_t heads,
 // readback around this; the fused prefill front runs it in the same list as the QKV
 // GEMM, qk norm, rope and KV append, so a prefill layer pays ONE fence for the whole
 // attention half and the data is already where the kernel wants it.
+// `param_slot` moves the cbuffer when several layers share one command list: the block
+// carries kv_cache_base, which is the layer's slice of the KV cache, so two queued layers
+// writing slot 0 make the earlier one attend over the later one's slice. Untouched by
+// every other dispatch in a layer, which is why it is a parameter and not a constant.
 void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
                          std::size_t tokens, std::size_t heads, std::size_t kv_heads,
                          std::size_t head_dim, float inv_scale, std::size_t layer,
-                         std::size_t start_pos) {
+                         std::size_t start_pos, std::uint64_t param_slot = 0) {
     struct FlashAttnParamsCB {
         uint32_t tokens;
         uint32_t heads;
@@ -3935,9 +4304,9 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
     cb.first_pos = 0;
     cb.pad0 = 0;
     cb.pad1 = 0;
-    // Slot 0 is the flash CB; every other slot in this list belongs to the GEMMs,
-    // qk-norm and rope dispatches around it.
-    std::memcpy(s.params_cpu, &cb, sizeof(cb));
+    // Slot 0 is the flash CB when one layer owns the list; every other slot belongs to the
+    // GEMMs, qk-norm and rope dispatches around it. A carried list passes a slot per layer.
+    std::memcpy(static_cast<std::uint8_t*>(s.params_cpu) + param_slot, &cb, sizeof(cb));
 
     // Prefill attention kernel: keys-across-lanes, the tiled kernel's block of query
     // tokens (kFlashTokensPerWorkgroup), or legacy.
@@ -3956,7 +4325,8 @@ void flash_record_locked(State& s, std::uint64_t q_va, std::uint64_t out_va,
         flash_pso = s.pso_flash_keys64.Get();
     }
     s.list->SetPipelineState(flash_pso);
-    s.list->SetComputeRootConstantBufferView(0, s.params->GetGPUVirtualAddress());
+    s.list->SetComputeRootConstantBufferView(0,
+                                             s.params->GetGPUVirtualAddress() + param_slot);
     s.list->SetComputeRootShaderResourceView(1, q_va);
     s.list->SetComputeRootShaderResourceView(2, s.kcache->GetGPUVirtualAddress());
     s.list->SetComputeRootShaderResourceView(3, s.vcache->GetGPUVirtualAddress());
@@ -4279,7 +4649,7 @@ bool measure_dstorage_host_file(const wchar_t* path, std::uint64_t file_bytes) n
     }
     std::uint64_t bytes = 0, mmap_us = 0, dstorage_us = 0;
     if (!dstorage_compare_host_reads(path, file_bytes, &bytes, &mmap_us, &dstorage_us) ||
-        bytes != file_bytes * kDstorageComparePasses || !mmap_us || !dstorage_us) {
+        bytes != file_bytes * 3 || !mmap_us || !dstorage_us) {
         ++s.stats.dstorage_compare_failures;
         return false;
     }
@@ -4289,8 +4659,30 @@ bool measure_dstorage_host_file(const wchar_t* path, std::uint64_t file_bytes) n
     return true;
 }
 
+bool measure_dstorage_upload(const wchar_t* path, std::uint64_t file_bytes) noexcept {
+    if (!path || !file_bytes) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s) || !s.adapter.gpu_upload_heap_supported) {
+        ++s.stats.dstorage_upload_failures;
+        return false;
+    }
+    std::uint64_t bytes = 0, first_us = 0, second_us = 0;
+    if (!dstorage_read_upload_heap(s.device.Get(), path, file_bytes, &bytes, &first_us,
+                                   &second_us) ||
+        bytes != file_bytes || !first_us || !second_us) {
+        ++s.stats.dstorage_upload_failures;
+        return false;
+    }
+    s.stats.dstorage_upload_bytes += bytes;
+    s.stats.dstorage_upload_us += first_us;
+    s.stats.dstorage_upload_warm_us += second_us;
+    return true;
+}
+
 #else
 bool measure_dstorage_host_file(const wchar_t*, std::uint64_t) noexcept { return false; }
+bool measure_dstorage_upload(const wchar_t*, std::uint64_t) noexcept { return false; }
 #endif
 
 void trace_report() {
@@ -4379,6 +4771,14 @@ void shutdown() noexcept {
     s.pso_gemm_fused.Reset();
     s.pso_gemm_dp4a.Reset();
     s.pso_gemm_i8.Reset();
+    s.pso_gemm_i8_split.Reset();
+    s.pso_gemm_i8_reduce.Reset();
+    s.pso_gemm_i8_pq.Reset();
+    s.pso_gemm_i8_prep.Reset();
+    s.gemm_partials.Reset();
+    s.gemm_partials_cap = 0;
+    s.gemm_xprep.Reset();
+    s.gemm_xprep_cap = 0;
     s.pso_gemv_dp4a.Reset();
     s.pso_quantize_acts.Reset();
     s.pso_rope.Reset();
@@ -5015,6 +5415,9 @@ struct FfnPrefillPlan {
     // Device VA of the residual rows (B.h1 = A.t0 + x): the merged front's staged copy
     // when it already has one, otherwise this plan's own upload buffer.
     std::uint64_t x_src{};
+    // Offset of this layer's norm weight inside the shared upload buffer. A carried list
+    // cannot reuse one slot: the weight changes per layer and is read at execution.
+    std::uint64_t n_src{};
     // Whether the record copies the finished residual into the readback buffer. False
     // while the layer chain keeps it on the device.
     bool copy_out{true};
@@ -5032,13 +5435,73 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
                              const float* x, const float* attn_out, std::size_t tokens,
                              std::size_t hidden, std::size_t attn_width,
                              std::size_t ffn_rows, float epsilon, bool attn_on_device,
-                             bool x_pre_staged, const FfnSlots& slots, FfnPrefillPlan& plan);
+                             bool x_pre_staged, const FfnSlots& slots, FfnPrefillPlan& plan,
+                             std::size_t stage_slab = 0, std::size_t stage_slabs = 1);
 void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan);
 
 // Brings the caller's residual rows up to date from the device copy. Only the paths that
 // still compute on the host need it: a declined front, the host FFN half, the end of the
 // prefill. When the merged chain keeps the residual resident this is skipped entirely.
+// ZEN_D3D12_PREFILL_ONE_SUBMIT=1 carries one command list across consecutive merged
+// prefill layers, so several layers pay one fence instead of one each. Off by default:
+// every layer is then its own submission, exactly as before.
+//
+// Three defects had to be fixed before two layers could share a list, all of the same
+// shape - a value written per layer that earlier layers read at execution:
+//   - front_tab was sized for one layer, so the second layer's growth reallocated storage
+//     the first layer's recorded dispatches already bound;
+//   - the FFN plan writes nbuf and stages wbuf, so the open list must be closed before any
+//     staging starts, not at the plan site;
+//   - flash_record_locked wrote its cbuffer to parameter slot 0, and that block carries
+//     kv_cache_base: the second layer made the first attend over its cache slice.
+// Now the front table, the FFN norm weight and the flash cbuffer are slabbed per layer,
+// and every layer count 1..7 reproduces the per-layer fingerprint exactly.
+bool prefill_batch_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("ZEN_D3D12_PREFILL_ONE_SUBMIT");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+// First of the free 256B parameter slots a carried list uses for its per-layer flash
+// cbuffer (5376..6912 are unused by every dispatch of a merged layer; 7168 is the fused
+// LM head).
+constexpr std::uint64_t kFlashBatchSlotBase = 5376;
+
+// Slabs in the carried list before it is flushed. Bounded by the staged front table:
+// eight layers of tab_total is a few hundred KB even at T=512.
+// ZEN_D3D12_PREFILL_BATCH_LAYERS overrides it, which is what isolates a residency fault
+// to the layer that introduces it (1 = one layer per list, the previous behaviour).
+std::size_t batch_slab_limit() {
+    static const std::size_t n = [] {
+        const char* e = std::getenv("ZEN_D3D12_PREFILL_BATCH_LAYERS");
+        if (e) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1 && v <= 64) return static_cast<std::size_t>(v);
+        }
+        // 7 is the largest slab count with a free parameter slot each: the batched flash
+        // cbuffer starts at kFlashBatchSlotBase and cannot run past 7168, which the fused
+        // LM head owns. Seven turns a 16-layer prefill's 16 fences into 3.
+        return std::size_t(7);
+    }();
+    return n;
+}
+constexpr std::size_t kBatchSlabsMax = 64;
+
+// Ends a carried list: close, submit, wait once. Returns false if the queue failed.
+bool prefill_batch_close_locked(State& s) {
+    if (!s.batch_open) return true;
+    s.batch_open = false;
+    s.batch_next_layer = 0;
+    s.list->Close();
+    return execute_and_wait(s);
+}
+
 bool prefill_residual_flush_locked(State& s) {
+    // A carried list still holds this layer's residual writes. Executing it here is what
+    // makes them readable, and it must happen before the allocator is reset below, which
+    // would otherwise discard the recorded work while leaving the fence clear.
+    if (!prefill_batch_close_locked(s)) return false;
     if (!s.prefill_resident || s.prefill_host_valid) return true;
     zen::diag::Scope sfl("prefill.res_flush", zen::diag::Phase::compute);
     if (!s.prefill_out_host || !s.ybuf || !s.yread) return false;
@@ -5154,14 +5617,30 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
                                            : s.pso_gemm.Get();
     if (!gemm_pso) return false;
 
-    WeightEntry* qe = lookup_weights(s, q_w, q_width, hidden);
-    WeightEntry* ke = lookup_weights(s, k_w, kv_width, hidden);
-    WeightEntry* ve = lookup_weights(s, v_w, kv_width, hidden);
-    if (!qe || !ke || !ve) return false;
-    // Hold the residency records: a later lookup could evict and invalidate a buffer
-    // this list is still reading.
-    ComPtr<ID3D12Resource> qg = qe->quants, kg = ke->quants, vg = ve->quants;
-    const std::uint64_t qsc = qe->scales_va, ksc = ke->scales_va, vsc = ve->scales_va;
+    // Take each entry's resource and scale address before the next lookup: a lookup that
+    // would put residency over the budget evicts the whole map, so a WeightEntry* held
+    // across one dangles. Holding the ComPtrs is what keeps the buffers this list reads
+    // alive when a later lookup evicts them - the map entry is only the lookup key.
+    ComPtr<ID3D12Resource> qg, kg, vg;
+    std::uint64_t qsc = 0, ksc = 0, vsc = 0;
+    if (WeightEntry* e = lookup_weights(s, q_w, q_width, hidden)) {
+        qg = e->quants;
+        qsc = e->scales_va;
+    } else {
+        return false;
+    }
+    if (WeightEntry* e = lookup_weights(s, k_w, kv_width, hidden)) {
+        kg = e->quants;
+        ksc = e->scales_va;
+    } else {
+        return false;
+    }
+    if (WeightEntry* e = lookup_weights(s, v_w, kv_width, hidden)) {
+        vg = e->quants;
+        vsc = e->scales_va;
+    } else {
+        return false;
+    }
 
     auto span = [](std::uint64_t b) { return (b + 255ull) & ~255ull; };
     const std::uint64_t q_span = span(static_cast<std::uint64_t>(tokens) * q_width * 4u);
@@ -5174,6 +5653,20 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         use_i8 ? kGemmTokensPerTileI8 : (use_t ? kGemmTokensPerTileT : kTokensPerTile);
     const std::size_t padded_tokens = (tokens + x_tile - 1u) / x_tile * x_tile;
     const std::size_t x_bytes = padded_tokens * hidden * sizeof(float);
+    // Decide batch membership BEFORE anything is staged, and execute an open list that this
+    // layer cannot join. The FFN plan below writes the norm weight into nbuf and stages
+    // wbuf, and the front rewrites the front table and xbuf: every one of those is still
+    // read at execution by the layers already recorded, so staging before the close hands
+    // them this layer's data. That failure is silent - wrong logits, no error.
+    const bool batch = prefill_batch_enabled() && ffn && ffn->keep_resident && s.batch_open &&
+                       s.batch_next_layer == layer &&
+                       s.batch_used_layers < batch_slab_limit() && s.prefill_resident &&
+                       s.prefill_res_tokens == tokens && s.prefill_res_hidden == hidden &&
+                       s.batch_tokens == tokens && s.batch_hidden == hidden;
+    if (s.batch_open && !batch) {
+        if (!prefill_batch_close_locked(s)) return false;
+    }
+
     // Flash scratch first: the FFN plan validates it, and without it the very first
     // layer declines the merge (fa_out does not exist yet) and pays a second fence.
     // Neither this nor the plan touches what the plan goes on to reserve.
@@ -5200,7 +5693,9 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         if (!ffn_prefill_plan_locked(s, ffn->attn_output_w, ffn->gate_w, ffn->up_w,
                                      ffn->down_w, ffn->norm_weight, ffn->x, nullptr,
                                      tokens, hidden, q_width, ffn->ffn_rows, epsilon,
-                                     true, true, slots, fplan)) {
+                                     true, true, slots, fplan,
+                                     batch ? (s.batch_used_layers % batch_slab_limit()) : 0,
+                                     prefill_batch_enabled() ? batch_slab_limit() : 1)) {
             return false;
         }
         fplan.copy_out = !ffn->keep_resident;
@@ -5225,6 +5720,7 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     const std::uint64_t res_va = res_in ? s.ybuf->GetGPUVirtualAddress() + s.prefill_res_off
                                        : s.xbuf->GetGPUVirtualAddress();
     if (ffn) fplan.x_src = res_va;
+
 
     // The two qk-norm rows and the two rope tables share one upload buffer: one
     // allocation and four small memcpys instead of five of each.
@@ -5267,16 +5763,24 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         cap = bytes;
         return true;
     };
-    if (!ensure_upload(s.front_tab, s.front_tab_cpu, s.front_tab_cap, tab_total)) return false;
+    // A batched layer gets its own slab of the front table: the norm weight below is
+    // rewritten by every layer at record time, and a carried list reads it at execution.
+    // Sized for every slab whenever the mode is on: growing the buffer when the second
+    // layer joins would reallocate storage that the first layer's recorded dispatches
+    // already bind, which reads as a GPU page fault far from the real cause.
+    const std::size_t slabs = batch_slab_limit();
+    const std::size_t tab_off = batch ? (s.batch_used_layers % slabs) * tab_total : 0;
+    const std::size_t tab_slabs = prefill_batch_enabled() ? slabs : 1;
+    if (!ensure_upload(s.front_tab, s.front_tab_cpu, s.front_tab_cap, tab_total * tab_slabs))
+        return false;
+    auto* tab_dst = static_cast<std::uint8_t*>(s.front_tab_cpu) + tab_off;
     if (use_qk) {
-        std::memcpy(s.front_tab_cpu, q_norm, head_dim * sizeof(float));
-        std::memcpy(static_cast<std::uint8_t*>(s.front_tab_cpu) + wrow, k_norm,
-                    head_dim * sizeof(float));
+        std::memcpy(tab_dst, q_norm, head_dim * sizeof(float));
+        std::memcpy(tab_dst + wrow, k_norm, head_dim * sizeof(float));
     }
-    std::memcpy(static_cast<std::uint8_t*>(s.front_tab_cpu) + cos_off, cos, tab_bytes);
-    std::memcpy(static_cast<std::uint8_t*>(s.front_tab_cpu) + sin_off, sin, tab_bytes);
-    std::memcpy(static_cast<std::uint8_t*>(s.front_tab_cpu) + nw_off, norm_weight,
-                hidden * sizeof(float));
+    std::memcpy(tab_dst + cos_off, cos, tab_bytes);
+    std::memcpy(tab_dst + sin_off, sin, tab_bytes);
+    std::memcpy(tab_dst + nw_off, norm_weight, hidden * sizeof(float));
     if (!ensure_device(s.front_dev, s.front_dev_cap, static_cast<std::size_t>(total))) {
         return false;
     }
@@ -5320,20 +5824,38 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
     const std::uint64_t pb = s.params->GetGPUVirtualAddress();
     const std::uint64_t yv = s.ybuf->GetGPUVirtualAddress();
     const std::uint64_t av = s.front_dev->GetGPUVirtualAddress();
-    const std::uint64_t tab_va = s.front_tab->GetGPUVirtualAddress();
+    const std::uint64_t tab_va = s.front_tab->GetGPUVirtualAddress() + tab_off;
     const std::uint64_t nrm_va = s.attn_norm_dev->GetGPUVirtualAddress();
     const std::uint64_t out_off[3] = {0, q_span, q_span + k_span};
 
-    s.allocator->Reset();
-    s.list->Reset(s.allocator.Get(), gemm_pso);
-    s.list->SetComputeRootSignature(s.root.Get());
-    if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    // Host cost of recording this layer's commands. The submit and fence halves are timed
+    // in execute_and_wait/wait_gpu; clearing them here makes a layer that joins a carried
+    // list report no submit of its own instead of inheriting the previous flush's numbers.
+    s.last_submit_us = 0;
+    s.last_wait_us = 0;
+    const auto record_start = std::chrono::steady_clock::now();
+
+    // Continue the carried list when this layer joins an open batch; otherwise open a new
+    // one. Resetting the allocator here would discard the layers already recorded, so the
+    // batch decision has to be made before the reset, not after it.
+    if (!batch) {
+        s.allocator->Reset();
+        s.list->Reset(s.allocator.Get(), gemm_pso);
+        s.list->SetComputeRootSignature(s.root.Get());
+        if (prefill_batch_enabled() && ffn) {
+            s.batch_open = true;
+            s.batch_used_layers = 0;
+            s.batch_tokens = tokens;
+            s.batch_hidden = hidden;
+        }
+    }
+    if (s.trace && !batch) {
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kBracketOrigin);
         // The stage table's own start boundary. 0 above is the layer-bracket start and is
         // only emitted when those brackets are on, which they are not past 20 layers, so
         // reading 0 left the table silently skipped for large models. Stamped adjacent so
         // the two differ by packet spacing only.
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 112);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kTableStart);
     }
 
     // 0. Attention RMS norm, in this submission: the CPU loop this replaces cost
@@ -5516,7 +6038,9 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         transition(s, s.fa_out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         flash_record_locked(s, av, s.fa_out->GetGPUVirtualAddress(), tokens, heads,
-                            kv_heads, head_dim, inv_scale, layer, start_pos);
+                            kv_heads, head_dim, inv_scale, layer, start_pos,
+                            batch ? kFlashBatchSlotBase + (s.batch_used_layers % slabs) * 256
+                                  : 0);
         // Hand the caches back in the state decode and the next front submission assume,
         // and leave the attention output in UNORDERED_ACCESS: the FFN chain reads it.
         transition(s, s.kcache.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -5542,19 +6066,44 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
         // base to the new residual base instead of two.
         ffn_prefill_record_locked(s, fplan);
     }
+    if (s.batch_open) {
+        // Stay open for the next layer: no Close, no submit, no fence. The residual stays
+        // in ybuf exactly as the single-layer path leaves it when keep_resident is set, so
+        // the next layer's res_in test and the final flush both behave unchanged.
+        s.prefill_resident = true;
+        s.prefill_res_off = fplan.a_fin;
+        s.prefill_res_tokens = tokens;
+        s.prefill_res_hidden = hidden;
+        s.prefill_out_host = ffn->out;
+        s.prefill_host_valid = false;
+        s.batch_next_layer = layer + 1;
+        ++s.batch_used_layers;
+        s.stats.dispatches += 16;
+        ++s.stats.batches;
+        return true;
+    }
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-        s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 113,
-                                 s.ts_read.Get(), 0);
+        s.list->ResolveQueryData(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                 ts::kTableResolveCount, s.ts_read.Get(), 0);
     }
     s.list->Close();
+    s.last_record_us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - record_start)
+            .count());
     // CPU-side cost of one whole prefill layer: submission plus the fence that waits
     // for it. Compared with the stamped GPU interval below, this is the only way to
-    // tell a slow kernel from a slow submission path.
+    // tell a slow kernel from a slow submission path. The per-layer line printed below
+    // splits that host time into record, submit and wait; this scope keeps the total.
     {
         zen::diag::Scope cpu("prefill.layer.submit", zen::diag::Phase::compute);
         if (!execute_and_wait(s)) return false;
     }
+    // Per-layer host split, printed once the stage table below has resolved this layer's
+    // stamped GPU total: with gpu on the same line, wait-gpu is the time the fence covers
+    // that no kernel stamp does, measured per layer instead of inferred from a pass mean.
+    std::uint64_t layer_gpu_us = 0;
 
     // Split the layer bracket into its stages. A layer with an unstamped or out-of-order
     // boundary is skipped whole instead of being reported as a bogus delta.
@@ -5570,6 +6119,15 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
                                          ts::kStageFfnAddnEnd};
             std::uint64_t b[11];
             for (int i = 0; i < 11; ++i) b[i] = st[kSlot[i]];
+            // A pass starts at its layer 0, so that is where the table restarts: one
+            // prefill invocation, one token count, one layer count.
+            if (layer == 0) {
+                for (int i = 0; i < 10; ++i) s.stage_us[i] = 0;
+                s.stage_layers = 0;
+                s.stage_bracket_us = 0;
+                s.stage_host_us = 0;
+                s.stage_tokens = 0;
+            }
             bool ordered = true;
             for (int i = 0; i < 11; ++i) ordered = ordered && b[i] != 0;
             for (int i = 0; ordered && i < 10; ++i) ordered = b[i + 1] > b[i];
@@ -5586,7 +6144,15 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
                 // covered, so this counts each GPU microsecond once -- which gpu_us
                 // cannot promise, since more than one bracket feeds it.
                 s.stats.stamped_us += layer_us;
+                layer_gpu_us = layer_us;
                 ++s.stage_layers;
+                s.stage_tokens = static_cast<std::uint32_t>(tokens);
+                s.stage_host_us += s.last_record_us + s.last_submit_us + s.last_wait_us;
+                if (st[1] > st[0]) {
+                    s.stage_bracket_us += static_cast<std::uint64_t>(
+                        static_cast<double>(st[1] - st[0]) * 1000000.0 /
+                        static_cast<double>(s.ts_freq));
+                }
             }
             const D3D12_RANGE none{0, 0};
             s.ts_read->Unmap(0, &none);
@@ -5608,6 +6174,30 @@ bool attn_prefill_front_locked(State& s, const float* x, const float* norm_weigh
             const D3D12_RANGE none{0, 0};
             s.ts_read->Unmap(0, &none);
         }
+    }
+    if (s.trace) {
+        const std::uint64_t host_us = s.last_record_us + s.last_submit_us + s.last_wait_us;
+        const double pct = host_us ? 100.0 / static_cast<double>(host_us) : 0.0;
+        // No stamped total means the table was skipped for this layer (unstamped or
+        // out-of-order boundary); the wait is then unattributable and says so instead of
+        // reporting the whole fence as gap.
+        char gap_txt[24] = "n/a";
+        if (layer_gpu_us) {
+            std::snprintf(gap_txt, sizeof gap_txt, "%lld",
+                          static_cast<long long>(s.last_wait_us) -
+                              static_cast<long long>(layer_gpu_us));
+        }
+        std::printf("[d3d12] prefill layer[%zu]%s record=%llu submit=%llu wait=%llu gpu=%llu"
+                    " gap=%s us  (record %.1f%% submit %.1f%% wait %.1f%% of %.2f ms host)\n",
+                    layer, batch ? " carried" : "",
+                    static_cast<unsigned long long>(s.last_record_us),
+                    static_cast<unsigned long long>(s.last_submit_us),
+                    static_cast<unsigned long long>(s.last_wait_us),
+                    static_cast<unsigned long long>(layer_gpu_us), gap_txt,
+                    static_cast<double>(s.last_record_us) * pct,
+                    static_cast<double>(s.last_submit_us) * pct,
+                    static_cast<double>(s.last_wait_us) * pct,
+                    static_cast<double>(host_us) / 1000.0);
     }
     if (ffn) {
         // The rows stay in ybuf: the next layer's attention norm and its residual add both
@@ -6487,8 +7077,8 @@ void release_q8_0_weights(const std::uint8_t* weights) noexcept {
         s.stats.weight_bytes=s.weight_bytes;
         // Reloading a model releases the old one first, so a fresh load must report its
         // growth again instead of staying silent at the band the previous model reached.
-        if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
     }
+    if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
 }
 
 void release_kquant_weights(const std::uint8_t* weights) noexcept {
@@ -6507,8 +7097,8 @@ void release_kquant_weights(const std::uint8_t* weights) noexcept {
         s.stats.weight_bytes=s.weight_bytes;
         // Reloading a model releases the old one first, so a fresh load must report its
         // growth again instead of staying silent at the band the previous model reached.
-        if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
     }
+    if (s.weights.empty() && s.fused_mats.empty()) s.budget_band = 0;
 }
 
 bool gemm_kquant(const std::uint8_t* weights, const float* input, float* output,
@@ -7247,9 +7837,9 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                                        {{layers[li].gate_w, ffn_rows},
                                         {layers[li].up_w, ffn_rows}});
         }
-        // A budget eviction during fused-table construction clears the state-owned map,
-        // so any pointers collected before it are stale. Drop the whole fused attempt for
-        // this call and let the per-tensor path run instead.
+        // A budget eviction during fused-table construction clears the state-owned map;
+        // any earlier pointers in these vectors are then stale. Drop the whole fused
+        // attempt for this call and use the per-tensor path instead.
         if (s.residency_generation != fused_generation) {
             std::fill(fqkv.begin(), fqkv.end(), nullptr);
             std::fill(fgu.begin(), fgu.end(), nullptr);
@@ -7368,6 +7958,9 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
     if (layer_ts || op_ts) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     }
+    // Everything recorded from here to kTokenEnd is what the token bracket times, so the
+    // byte counter starts empty at the same instant the window opens.
+    s.sub_bytes = 0;
     if (s.trace) {
         s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kTokenStart);
     }
@@ -7606,6 +8199,11 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         auto gemv_auto = [&](std::uint64_t slot, ID3D12Resource* wq, std::uint64_t ws,
                              std::uint64_t in_gva, std::uint64_t out_gva, std::size_t rows,
                              std::size_t cols) {
+            // Q8_0: 34 bytes per 32-element block, i.e. 1.0625 B per weight. Every GEMV in
+            // the decode token reads its whole weight matrix once, so this is the streamed
+            // byte count -- the numerator the stamped window has to be divided by.
+            s.sub_bytes += static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(cols) *
+                           34 / 32;
             if (use_dp4a) {
                 gemv_dp4a(slot, wq, ws, cols, out_gva, rows);
             } else {
@@ -7662,6 +8260,13 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
         if (use_fqkv) {
             gemv_auto(kGemvBase + 0, fqkv[li]->quants.Get(), fqkv[li]->scales_va,
                       a_base + a_h, b_base + b_q, q_width + 2 * kv_width, hidden);
+            // One dispatch covers q, k and v, so there is no boundary between them. Stamp
+            // both closers here rather than leaving slots 43/44 unwritten: unwritten slots
+            // keep the previous token's values, which is how a fused run reported a k/v
+            // split of 1.7/0.2 us (0.2 us for 1.11 MB is 5.5 TB/s, i.e. no GEMV at all).
+            // Zero-length rows are printed as n/a by the layer-0 table.
+            stamp_op(2);
+            stamp_op(3);
         } else {
             gemv_auto(kGemvBase + 0, w.qq.Get(), w.qs, a_base + a_h, b_base + b_q, q_width, hidden);
             stamp_op(2); // k = [43, 44)
@@ -8123,7 +8728,13 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
             s.stats.dispatches += 2;  // final rmsnorm + vocab GEMV
         }
 
-        if (!wait_gpu(s)) return false;
+        {
+            // The fence wait proper. Everything the GPU spends is inside this span, so
+            // wall minus (submit + fence) is host time, and fence minus device-busy is
+            // launch latency the token cannot hide.
+            zen::diag::Scope fw("decode.fence", zen::diag::Phase::host);
+            if (!wait_gpu(s)) return false;
+        }
         // This path waits directly instead of through execute_and_wait(), so
         // without this the whole multi-layer submission is missing from the
         // wait/fence accounting and the trace report understates decode.
@@ -8142,11 +8753,15 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                         const double token_us =
                             static_cast<double>(stamps[ts::kTokenEnd] - stamps[ts::kTokenStart]) * 1000000.0 /
                             static_cast<double>(s.ts_freq);
-                        // 1.31 GB per token: 16 layers x 64.6 MB of Q8_0 weights plus the
-                        // 279 MB LM head. Against device-busy time, not wall.
-                        std::printf("[d3d12] decode token device-busy %.1f us = %.0f GB/s "
-                                    "(1.31 GB/token)\n",
-                                    token_us, token_us > 0.0 ? 1310.0 / token_us * 1000.0 : 0.0);
+                        // Measured bytes, not an assumed 1.31 GB: the counter is what the
+                        // queue was actually handed between kTokenStart and kTokenEnd, so
+                        // this number answers whether the LM head is inside the window.
+                        const double mb = static_cast<double>(s.sub_bytes) / 1e6;
+                        const double assigned = 1310.0 / token_us * 1000.0;
+                        std::printf("[d3d12] decode token device-busy %.1f us: submitted %.1f MB "
+                                    "= %.0f GB/s (assumed 1.31 GB would be %.0f GB/s)\n",
+                                    token_us, mb,
+                                    token_us > 0.0 ? mb * 1000.0 / token_us : 0.0, assigned);
                     }
                     const auto stamp_us = [freq = s.ts_freq](std::uint64_t a, std::uint64_t b) {
                         return a <= b ? static_cast<double>(b - a) * 1e6 /
@@ -8226,8 +8841,25 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
                             const std::size_t end = op_stamp_first + oi;
                             const double t = stamp_us(stamps[beg], stamps[end]);
                             op_total += t;
-                            std::printf(" %s=%.1f", op_names[oi], t);
+                            // A zero-length row means the two stamps share an instant: the
+                            // boundary does not exist for this shape (k and v inside one
+                            // fused QKV dispatch). Printing 0.0 there would read as "this
+                            // stage is free" rather than "this stage was never separate".
+                            if (t > 0.0) {
+                                std::printf(" %s=%.1f", op_names[oi], t);
+                            } else {
+                                std::printf(" %s=n/a", op_names[oi]);
+                            }
                         }
+                        // The rows tile [1,57) by construction, so total is the span from the
+                        // copy-in start to the addn2 close and edges measures only arithmetic
+                        // drift. Do not compare against slots 0/1 here: in this path they are
+                        // two adjacent prologue stamps (measured 0.7 us) and not a layer
+                        // bracket at all -- reading them as one is how a table comes to
+                        // "disagree" with a bracket it never spanned.
+                        const double span_us = stamp_us(stamps[1], stamps[op_stamp_first + 16]);
+                        std::printf(" | total=%.1f span=%.1f edges=%.1f\n", op_total, span_us,
+                                    span_us - op_total);
                         const double probe0 = stamp_us(stamps[34], stamps[35]);
                         const double kcopy = stamp_us(stamps[op_stamp_first + 6], stamps[58]);
                         const double vcopy = stamp_us(stamps[58], stamps[59]);
@@ -8284,17 +8916,21 @@ bool layer_decode_pipeline(const LayerDecodeParams* layers, std::size_t num_laye
             std::memcpy(lm->logits, static_cast<const std::uint8_t*>(mapped) + logits_off,
                         lm->vocab_rows * sizeof(float));
         }
+        const D3D12_RANGE written{0, 0};
+        s.yread->Unmap(0, &written);
     }
-    const D3D12_RANGE written{0, 0};
-    s.yread->Unmap(0, &written);
     if (lm_active) {
         lm->fused = true;
     }
 
     // Every layer wrote this token's k/v rows for position `pos` in the submission that
-    // just completed, so the whole [pos, pos + 1) range is now resident.
-    for (std::size_t li = 0; li < num_layers; ++li) {
-        kv_resident_merge(s, layers[li].layer, layers[li].pos, 1);
+    // just completed, so the whole [pos, pos + 1) range is now resident. This walks all
+    // layers on the host per token, so it is timed rather than left in the remainder.
+    {
+        zen::diag::Scope kv("decode.kvresidency", zen::diag::Phase::host);
+        for (std::size_t li = 0; li < num_layers; ++li) {
+            kv_resident_merge(s, layers[li].layer, layers[li].pos, 1);
+        }
     }
 
     if (const char* trace = std::getenv("ZEN_D3D12_TRACE"); trace && trace[0] == '1') {
@@ -9086,7 +9722,8 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
                              const float* x, const float* attn_out, std::size_t tokens,
                              std::size_t hidden, std::size_t attn_width,
                              std::size_t ffn_rows, float epsilon, bool attn_on_device,
-                             bool x_pre_staged, const FfnSlots& slots, FfnPrefillPlan& plan) {
+                             bool x_pre_staged, const FfnSlots& slots, FfnPrefillPlan& plan,
+                             std::size_t stage_slab, std::size_t stage_slabs) {
     // The legacy DP4A path quantises activations on the host, so it cannot run here:
     // this chain never brings an intermediate back to the host between stages. The
     // integer kernel quantises on the device and keeps every intermediate in device
@@ -9209,9 +9846,13 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
     if (!x_pre_staged && !ensure_upload(s.wbuf, s.w_cpu, s.w_cap, s.device.Get(), x_bytes)) {
         return false;
     }
-    if (!ensure_upload(s.nbuf, s.n_cpu, s.n_cap, s.device.Get(), hidden * sizeof(float))) {
+    // One slab per layer in a carried list: see FfnPrefillPlan::n_src.
+    const std::uint64_t n_slab = ((hidden * sizeof(float)) + kAlign - 1) & ~(kAlign - 1);
+    if (!ensure_upload(s.nbuf, s.n_cpu, s.n_cap, s.device.Get(),
+                       static_cast<std::size_t>(n_slab * stage_slabs))) {
         return false;
     }
+    plan.n_src = n_slab * stage_slab;
     if (!attn_on_device) {
         std::memcpy(s.x_cpu, attn_out, tokens * attn_width * sizeof(float));
     }
@@ -9222,7 +9863,8 @@ bool ffn_prefill_plan_locked(State& s, const std::uint8_t* attn_out_w,
         std::memcpy(s.w_cpu, x, x_bytes);
         plan.x_src = s.wbuf->GetGPUVirtualAddress();
     }
-    std::memcpy(s.n_cpu, norm_weight, hidden * sizeof(float));
+    std::memcpy(static_cast<std::uint8_t*>(s.n_cpu) + plan.n_src, norm_weight,
+                hidden * sizeof(float));
 
     // Distinct 256B param slots per dispatch (upload-heap CBVs are read at execution,
     // so a shared slot would make every dispatch use the last written values). The
@@ -9396,12 +10038,12 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->SetPipelineState(s.pso_rms.Get());
     s.list->SetComputeRootConstantBufferView(0, params_base + kRmsSlot);
     s.list->SetComputeRootShaderResourceView(1, b_base + b_h1);
-    s.list->SetComputeRootShaderResourceView(2, s.nbuf->GetGPUVirtualAddress());
+    s.list->SetComputeRootShaderResourceView(2, s.nbuf->GetGPUVirtualAddress() + plan.n_src);
     s.list->SetComputeRootUnorderedAccessView(5, a_base + a_h2);
     s.list->Dispatch(static_cast<UINT>(tokens), 1, 1);
 
     if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 105);
+        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, ts::kStageFfnPre);
     }
 
     // 4/5. gate and up GEMMs from the normed rows into B (no state change
@@ -9418,9 +10060,6 @@ void ffn_prefill_record_locked(State& s, const FfnPrefillPlan& plan) {
     s.list->SetComputeRootShaderResourceView(4, a_base + a_h2);
     s.list->SetComputeRootUnorderedAccessView(5, b_base + b_g);
     s.list->Dispatch(static_cast<UINT>(plan.groups_ffn), gemm_groups_y, 1);
-    if (s.trace) {
-        s.list->EndQuery(s.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 106);
-    }
 
     s.list->SetComputeRootConstantBufferView(0, params_base + kGemmBase + 512);
     s.list->SetComputeRootShaderResourceView(1, u_q->GetGPUVirtualAddress());
@@ -9578,6 +10217,25 @@ bool prefill_x_finite() noexcept {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.prefill_x_finite;
+}
+
+// Starts a carried prefill list. Called by the runtime before its layer loop when
+// ZEN_D3D12_PREFILL_ONE_SUBMIT=1; a no-op (false) when the mode is off, so callers do not
+// branch on the environment themselves.
+bool prefill_batch_begin() noexcept {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s)) return false;
+    return prefill_batch_enabled();
+}
+
+// Executes whatever the carried list holds and brings the runtime's rows up to date. Safe
+// with no batch open. Returns false only if the queue failed.
+bool prefill_batch_flush() noexcept {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!init_locked(s)) return false;
+    return prefill_residual_flush_locked(s);
 }
 
 bool prefill_residual_invalidate() noexcept {

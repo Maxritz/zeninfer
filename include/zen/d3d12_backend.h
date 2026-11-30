@@ -37,11 +37,13 @@ struct Stats {
     std::uint64_t upload_bytes{};
     std::uint64_t weight_bytes{};
     std::uint64_t residency_band_reports{};  // traced budget-growth lines, used by reload checks
-    // Standalone full-file host-buffer read comparison; not part of upload_us.
-    std::uint64_t dstorage_compare_bytes{};
-    std::uint64_t mmap_read_us{};
-    std::uint64_t dstorage_host_read_us{};
-    std::uint64_t dstorage_compare_failures{};
+    // Budget-forced evictions (the CLEAR in upload_weights / lookup_kquant_weights) and
+    // merged tables ensure_fused_mat declined for budget. A machine with a large card
+    // never reaches either, so both are forced by ZEN_D3D12_RESIDENCY_BUDGET_MB or
+    // ZEN_D3D12_RESIDENCY_PERCENT and asserted by the eviction run.
+    std::uint64_t residency_clears{};
+    std::uint64_t residency_rejections{};  // individual tensor exceeded the admission budget
+    std::uint64_t fused_mat_budget_skips{};
     std::uint64_t queue_us{};   // CPU time inside ExecuteCommandLists (driver acceptance)
     std::uint64_t wait_us{};    // fence wait only, GPU retire latency
     // GPU time measured by timestamp queries and tiled per layer (the twelve stage
@@ -72,6 +74,16 @@ struct Stats {
     std::uint64_t qkv_copy_us{};  // dispatches -> readback copy, same two paths
     std::uint64_t ffn_copy_us{};
     std::uint64_t fallbacks{};
+    // Standalone full-file host-buffer read comparison; not part of upload_us.
+    std::uint64_t dstorage_compare_bytes{};
+    std::uint64_t mmap_read_us{};
+    std::uint64_t dstorage_host_read_us{};
+    std::uint64_t dstorage_compare_failures{};
+    // DirectStorage file-to-ReBAR-upload-heap measurement only; never part of upload_us.
+    std::uint64_t dstorage_upload_bytes{};
+    std::uint64_t dstorage_upload_us{};       // first pass: the load-time figure
+    std::uint64_t dstorage_upload_warm_us{};  // second pass: warm queue and destination
+    std::uint64_t dstorage_upload_failures{};
 };
 
 // True when this backend is selected (default-on when a 12.1 device opens;
@@ -137,11 +149,19 @@ bool gemm_q8_0_timed(const std::uint8_t* weights, const float* input, float* out
 // different tensor gets the previous bytes back unless it releases first.
 void release_q8_0_weights(const std::uint8_t* weights) noexcept;
 
-// Opt-in diagnostic (ZEN_DSTORAGE=1): compare full-file mmap+host-buffer reads against
-// DirectStorage file-to-host-buffer reads, each filling the same reusable destination.
-// Setup and validation are excluded; three alternating passes are summed. This is not the
-// model loader and is not part of upload_us. Failed reads report no partial bytes/times.
+// Opt-in diagnostic (ZEN_DSTORAGE=1): compare full-file mmap+host-buffer copies against
+// DirectStorage file-to-host-buffer reads. Setup is excluded, three alternating passes are
+// averaged. Not wired into model loading or upload_us. Failed reads report no partial data.
 bool measure_dstorage_host_file(const wchar_t* path, std::uint64_t file_bytes) noexcept;
+
+// Opt-in diagnostic (ZEN_DSTORAGE=1): DirectStorage reads the whole file in 64 MiB chunks
+// straight into a ReBAR GPU_UPLOAD buffer, twice, reusing the destination. Both passes are
+// summed into stats; the first is the load-time figure, the second the warm rate. Nothing is
+// repacked, so this bounds any DirectStorage loader rather than replacing the current
+// mapped-file/repack path, and it is not part of upload_us. Returns false without the
+// package, without a D3D12 12.1+ device with GPU upload heaps, or on any incomplete/failed
+// read.
+bool measure_dstorage_upload(const wchar_t* path, std::uint64_t file_bytes) noexcept;
 // Q4_K GPU GEMM (experimental, basic, no tiling). Falls back to CPU on failure.
 bool gemm_q4k(const std::uint8_t* weights, const float* input, float* output,
               std::size_t tokens, std::size_t rows, std::size_t columns) noexcept;
@@ -210,6 +230,18 @@ bool prefill_x_finite() noexcept;
 
 // Drops the device-resident residual: call after the host recomputes the layer output.
 bool prefill_residual_invalidate() noexcept;
+
+// ZEN_D3D12_PREFILL_ONE_SUBMIT=1: consecutive merged prefill layers append to one command
+// list and share a single fence, removing the per-layer submit/wait. Measured fence
+// latency over 16 layers on Llama-3.2-1B Q8_0: 125 us at T=64, 168 at T=128, 400 at T=512
+// (8-12% of prefill). `prefill_batch_begin` returns false when the mode is off.
+// `prefill_batch_flush` executes the carried list and copies the final residual back; the
+// caller must run it before reading x or leaving the prefill. Host-side layer work flushes
+// on its own through prefill_residual_flush_locked. While a batch is open the per-stage
+// timestamp table is not maintained - a stage's query slot cannot be read before the next
+// layer overwrites it - so the layer stage table is produced only with the mode off.
+bool prefill_batch_begin() noexcept;
+bool prefill_batch_flush() noexcept;
 
 // The whole attention half of a PREFILL layer in one submission:
 //   QKV GEMM -> qk RMS-norm -> RoPE -> KV cache append -> flash attention

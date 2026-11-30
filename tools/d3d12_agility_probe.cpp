@@ -8,6 +8,5 @@
 int main() {
     const bool ok = zen::d3d12::init();
     std::printf("d3d12 init=%s\n", ok ? "ok" : "failed");
-    std::fflush(stdout);
     return ok ? 0 : 1;
 }

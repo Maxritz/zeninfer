@@ -29,27 +29,20 @@
 #include <stdexcept>
 #include <vector>
 static int failures=0;
-static bool int8_route_seen=false;
-// Every compared element lands in exactly one of these buckets, so the population a
-// sweep covers is constant for a given shape list and only the split can move. Counting
-// just the model bucket made the total look like a correctness score that shrank when a
-// build served more shapes from an exact kernel - both builds passed, the number moved.
-static std::size_t int8_exact_passes=0,int8_model_passes=0;
+static bool d3d12_gemm_route_seen=false;
+// Sweep gates that took the int8 route, printed once so a green D3D12 run shows the
+// model gate was exercised instead of silently bypassed.
+static std::size_t int8_gates=0;
 #define CHECK(x) do{if(!(x)){std::cerr<<"FAIL line "<<__LINE__<<": " #x "\n";++failures;}}while(0)
 // ---- Quant-GEMM tolerance when the device kernel is the one running ----------------
 // Under a selected D3D12 backend, quant::gemm returns from d3d12::gemm_q8_0 for Q8_0
 // before it can reach any CPU kernel. That kernel keeps the weights in raw Q8_0 but
 // quantises the ACTIVATIONS to int8, one scale per 32 values (amax/127), so its output
-// is not the double reference and never was meant to be: at cols=8192 the sweep
-// measured 8.05 against a result-relative bound of 0.34 while the kernel did exactly
-// what it is designed to do.
-//
-// The gate is therefore the kernel's own arithmetic rather than a bound on how far it
-// may stray. int8_activation_value() reproduces the shader's output for one element
-// (quantise each 32-value block with amax/127 and round, then dot the int8 weights in
-// double). Both Q8_0 sweeps use columns divisible by 32, and row_bytes rejects other
-// widths, so the old partial-block magnitude-bound fallback was unreachable. It was also
-// too loose to catch a dropped block or doubled scale; require the model match instead.
+// is not the double reference and never was meant to be. The gate is therefore the
+// kernel's own arithmetic, not a bound on how far it may stray: int8_activation_value()
+// reproduces the shader's output for one element in the shader's float order. Both Q8_0
+// sweeps use columns divisible by 32 and row_bytes rejects other widths, so a
+// partial-block fallback is unreachable.
 double int8_activation_value(const std::vector<float>& ref,const float* x,
                              std::size_t cols,std::size_t r,std::size_t t){
     // Every step below is float, in the shader's order: amax over the block, inv =
@@ -73,29 +66,101 @@ double int8_activation_value(const std::vector<float>& ref,const float* x,
     }
     return sum;
 }
-bool int8_activation_matches(double got,double expected) noexcept {
-    const double tol=1.0e-3*std::max(1.0,std::abs(expected));
-    return std::abs(got-expected)<=tol;
+// Both gates have one shape: an absolute floor for results near zero, a relative term,
+// and - where the sweep gathered it - a term proportional to sum|w*x|, the magnitude a
+// float summation's rounding error scales with however far the terms cancel.
+// The coefficients differ because the claims differ. Against the double reference the
+// fp32 kernel is gated loosely enough for cancellation. Against the int8 model there is
+// no arithmetic difference to allow for: those are the same int8 products, so the only
+// gap is accumulation order - measured 1.3e-5 relative worst case, hence 2e-5 rather
+// than 1e-3, which sat 31x above the error it was supposed to bound.
+constexpr double kExactAbs=1.5e-3, kExactRel=1.5e-3;  // fp32 kernel vs double reference
+constexpr double kModelAbs=1.0e-3, kModelRel=2.0e-5;  // fp32 kernel vs int8 model
+constexpr double kMagnitudeRel=2.0e-5;
+struct Worst {
+    std::size_t element{};
+    double error{};
+    double tolerance{};
+    double ratio{};  // error/tolerance; the gate passes at <= 1
+};
+Worst worst_element(const float* actual,const std::vector<double>& expected,
+                    const std::vector<double>& magnitude,double absolute,double relative){
+    Worst worst{};
+    for(std::size_t i=0;i<expected.size();++i){
+        const double error=std::abs(double(actual[i])-expected[i]);
+        const double tolerance=absolute+relative*std::abs(expected[i])+
+            (magnitude.empty()?0.0:kMagnitudeRel*magnitude[i]);
+        const double ratio=std::isfinite(error)?error/tolerance:std::numeric_limits<double>::infinity();
+        if(ratio>worst.ratio)worst={i,error,tolerance,ratio};
+    }
+    return worst;
 }
-// True only when the Q8_0 GEMM really takes an int8 device path. enabled() reports the
-// opt-in flag alone and stays true when the device never opened, so the adapter has to
-// exist as well; it opens lazily inside the first gemm, which is why callers ask after
-// the call and not before. A CPU run, or ZEN_D3D12_GEMM_I8=0 without DP4A, keeps the
-// strict bound the CPU and fp32-device kernels are entitled to.
-bool device_int8_gemm_route(){
+// The modeled output for one shape. It depends on the weights, the activations and cols
+// alone, so each sweep builds it once and both worker counts compare against it.
+std::vector<double> int8_model_for(const std::vector<float>& ref,const float* x,
+                                   std::size_t tokens,std::size_t rows,std::size_t cols){
+    std::vector<double> model(tokens*rows);
+    for(std::size_t t=0;t<tokens;++t)for(std::size_t r=0;r<rows;++r)
+        model[t*rows+r]=int8_activation_value(ref,x,cols,r,t);
+    return model;
+}
+// The coordinates a failure line reports, so both sweeps stay in step with their message.
+struct SweepShape {
+    const char* label;
+    std::size_t tokens,rows,cols;
+    unsigned workers;
+};
+// Gate one sweep shape: against the modeled int8 output when this shape took the int8
+// route, otherwise against the exact double reference. One line names the worst element.
+void gate_sweep(const SweepShape& shape,const std::vector<float>& out,
+                const std::vector<double>& expected,const std::vector<double>& scale,
+                const std::vector<double>* model){
+    static const std::vector<double> no_magnitude;
+    const bool modeled=model!=nullptr;
+    if(modeled)++int8_gates;
+    const Worst worst=worst_element(out.data(),modeled?*model:expected,
+                                    modeled?no_magnitude:scale,
+                                    modeled?kModelAbs:kExactAbs,modeled?kModelRel:kExactRel);
+    if(worst.ratio<=1.0)return;
+    std::cerr<<"FAIL "<<shape.label<<(modeled?" int8 model":" exact")
+             <<" cols="<<shape.cols<<" rows="<<shape.rows<<" T="<<shape.tokens
+             <<" workers="<<shape.workers<<" err="<<worst.error
+             <<" tol="<<worst.tolerance<<" ratio="<<worst.ratio
+             <<" at(t="<<worst.element/shape.rows<<",r="<<worst.element%shape.rows<<")\n";
+    ++failures;
+}
 #if defined(ZEN_HAS_D3D12)
-    if(!zen::d3d12::enabled()||!zen::d3d12::info())return false;
+// True only when this shape reaches the int8 prefill GEMM. The backend declines
+// gemm_q8_0 below its 256*1024 token-row-column work threshold; those calls fall back
+// to the exact CPU path even when D3D12 is open and GEMM_I8 is enabled. DP4A and the
+// optional runtime kernel also pre-empt this int8 PSO.
+bool device_int8_gemm_route(std::size_t tokens,std::size_t rows,std::size_t cols){
+    constexpr std::size_t min_elements=256u*1024u;
+    if(tokens*rows*cols<min_elements||!zen::d3d12::enabled()||!zen::d3d12::info())return false;
+    const char* experimental=std::getenv("ZEN_D3D12_GEMM_EXPERIMENTAL");
+    const char* runtime=std::getenv("ZEN_D3D12_GEMM_RT");
+    if((experimental&&experimental[0]=='0')||(runtime&&runtime[0]=='1'))return false;
+    d3d12_gemm_route_seen=true;
     const char* i8=std::getenv("ZEN_D3D12_GEMM_I8");
     const char* dp4a=std::getenv("ZEN_D3D12_DP4A");
-    if(i8&&i8[0]=='0'&&!(dp4a&&dp4a[0]=='1'))return false;
-    int8_route_seen=true;
+    if((i8&&i8[0]=='0')||(dp4a&&dp4a[0]=='1'))return false;
     return true;
-#else
-    return false;
-#endif
 }
+#else
+// No device GEMM in this build: every sweep shape takes the exact reference.
+bool device_int8_gemm_route(std::size_t,std::size_t,std::size_t){return false;}
+#endif
 int main(){
     using namespace zen;
+    {
+        // A doubled-scale output must be rejected by the same worst-element gate used
+        // below for real device results.
+        const std::vector<double> expected={0.0, 12.5, -4.0};
+        const float doubled[]={0.0f, 25.0f, -4.0f};
+        const auto worst=worst_element(doubled,expected,{},kModelAbs,kModelRel);
+        CHECK(worst.element==1);
+        CHECK(worst.ratio>1.0);
+    }
     CHECK(model::identify_architecture("llama")==model::Architecture::llama);
     CHECK(model::identify_architecture("qwen3moe")==model::Architecture::qwen);
     CHECK(model::identify_architecture("bitnet-b1.58")==model::Architecture::bitnet);
@@ -426,26 +491,21 @@ int main(){
         for(const std::size_t T:{std::size_t(5),std::size_t(7),std::size_t(8),std::size_t(9),std::size_t(16)}){
             std::vector<float> xin(T*cols);
             for(std::size_t t=0;t<T;++t)for(std::size_t c=0;c<cols;++c)xin[t*cols+c]=float(int((t*7+c)%15)-7)*0.017f;
-            auto run_and_check=[&](unsigned workers){
+            // Reference and magnitude are per shape, not per worker count.
+            std::vector<double> expect(T*rows),scale(T*rows),model;
+            for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
+                double sum=0,mag=0;
+                for(std::size_t c=0;c<cols;++c){const double p=double(ref[r*cols+c])*xin[t*cols+c];sum+=p;mag+=std::abs(p);}
+                expect[t*rows+r]=sum;scale[t*rows+r]=mag;
+            }
+            for(const unsigned workers:{1u,4u}){
                 std::vector<float> out(T*rows,0.0f);
                 CHECK(quant::gemm(*q8fmt,packed.data(),xin.data(),out.data(),T,rows,cols,1.0f,workers));
                 // Asked after the call: the device is opened lazily inside gemm.
-                const bool i8=device_int8_gemm_route();
-                for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
-                    double expect=0;for(std::size_t c=0;c<cols;++c)expect+=double(ref[r*cols+c])*xin[t*cols+c];
-                    const float got=out[t*rows+r];
-                    bool ok=std::abs(got-static_cast<float>(expect))<=1.0e-3*std::max(1.0,std::abs(expect));
-                    if(ok)++int8_exact_passes;
-                    else if(i8){
-                        // Match what the int8 kernel should return, not a bound on it.
-                        const double model=int8_activation_value(ref,xin.data(),cols,r,t);
-                        ok=int8_activation_matches(double(got),model);
-                        if(ok)++int8_model_passes;
-                    }
-                    CHECK(ok);
-                }
-            };
-            run_and_check(1);run_and_check(4);
+                const bool i8=device_int8_gemm_route(T,rows,cols);
+                if(i8&&model.empty())model=int8_model_for(ref,xin.data(),T,rows,cols);
+                gate_sweep({"Q8_0",T,rows,cols,workers},out,expect,scale,i8?&model:nullptr);
+            }
         }
     }
     // ZI-P1 RED (perf): batched prefill must amortise per-row dequantisation, so
@@ -511,63 +571,25 @@ int main(){
                     for(std::size_t c=0;c<cols;++c){const double p=double(ref[r*cols+c])*xin[t*cols+c];sum+=p;mag+=std::abs(p);}
                     expect[t*rows+r]=sum;scale[t*rows+r]=mag;
                 }
-                // The model is a function of (ref, x, cols) alone, so it is built once per
-                // shape instead of once per worker count: every element needs it, and
-                // rebuilding it for the second run would double the sweep's run time.
                 std::vector<double> model;
                 for(const unsigned workers:{1u,4u}){
                     std::vector<float> out(T*rows,0.0f);
                     CHECK(quant::gemm(*q8fmt,packed.data(),xin.data(),out.data(),T,rows,cols,1.0f,workers));
-                    const bool i8=device_int8_gemm_route();   // the device opens lazily inside gemm
-                    if(i8&&model.empty()){
-                        model.resize(T*rows);
-                        for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r)
-                            model[t*rows+r]=int8_activation_value(ref,xin.data(),cols,r,t);
-                    }
-                    // Every element is compared, not just the one furthest from the reference.
-                    // A defect confined to one 32-value block of one row - a dropped block, a
-                    // doubled scale - leaves the worst element looking normal while that row is
-                    // wrong, which is exactly the shader bug this sweep exists to catch; a single
-                    // worst-element check passes it. Order per element is unchanged: the exact
-                    // reference first (the CPU path, or a device call that declined this shape,
-                    // must match it outright), then the int8-activation model when the kernel
-                    // really is the int8 one.
-                    std::size_t reported=0;
-                    for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){
-                        const double got=double(out[t*rows+r]);
-                        const double ex=expect[t*rows+r];
-                        const double err=std::abs(got-ex);
-                        // Two terms, because a float kernel's error has two sources. The first is
-                        // the result-relative slack the sweep has always used. The second is the
-                        // accumulation scale above: rounding along a different summation order is
-                        // proportional to the sum of the term magnitudes, not to the result, so an
-                        // element whose terms cancel to |result| < 1 carries the same absolute
-                        // error as its large neighbours and a result-relative bound alone rejects
-                        // it. The factor is calibrated by the sweep (the failure line prints the
-                        // scale it was measured against) and stays far below one dropped 32-value
-                        // block, which moves such an element by two orders of magnitude more.
-                        const double exact_tol=1.5e-3*std::max(1.0,std::abs(ex))+2.0e-5*scale[t*rows+r];
-                        if(err<=exact_tol){++int8_exact_passes;continue;}   // an exact kernel served it
-                        if(!i8){
-                            // Only the first few failures print: a real defect would otherwise
-                            // bury the log in one line per element.
-                            if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" exacterr="<<err<<" tol="<<exact_tol<<" scale="<<scale[t*rows+r]<<" at(t="<<t<<",r="<<r<<")\n";
-                            ++failures;continue;
-                        }
-                        if(int8_activation_matches(got,model[t*rows+r])){++int8_model_passes;continue;}
-                        const double model_tol=1.0e-3*std::max(1.0,std::abs(model[t*rows+r]));
-                        if(reported++<3)std::cerr<<"FAIL kblk sweep cols="<<cols<<" rows="<<rows<<" T="<<T<<" workers="<<workers<<" modelerr="<<std::abs(got-model[t*rows+r])<<" model_tol="<<model_tol<<" exacterr="<<std::abs(got-ex)<<" at(t="<<t<<",r="<<r<<")\n";
-                        ++failures;
-                    }
+                    const bool i8=device_int8_gemm_route(T,rows,cols);
+                    if(i8&&model.empty())model=int8_model_for(ref,xin.data(),T,rows,cols);
+                    gate_sweep({"kblk",T,rows,cols,workers},out,expect,scale,i8?&model:nullptr);
                 }
 #ifdef ZEN_HAS_AVX2_KERNELS
                 if(zen::cpu_has_avx2_fma()){
                     std::vector<float> outk(T*rows,0.0f);
                     CHECK(zen::gemm_q8_0_kblk_avx2(packed.data(),xin.data(),outk.data(),T,rows,cols,rows));
-                    double maxerr=0;std::size_t wt=0,wr=0;
-                    for(std::size_t t=0;t<T;++t)for(std::size_t r=0;r<rows;++r){double e=std::abs(double(outk[t*rows+r])-expect[t*rows+r]);if(e>maxerr){maxerr=e;wt=t;wr=r;}}
-                    const double tol=1.5e-3*std::max(1.0,std::abs(expect[wt*rows+wr]));
-                    if(maxerr>tol){std::cerr<<"FAIL kblk direct cols="<<cols<<" rows="<<rows<<" T="<<T<<" maxerr="<<maxerr<<" tol="<<tol<<" worst(t="<<wt<<",r="<<wr<<")\n";++failures;}
+                    const Worst worst=worst_element(outk.data(),expect,{},kExactAbs,kExactRel);
+                    if(worst.ratio>1.0){
+                        std::cerr<<"FAIL kblk direct cols="<<cols<<" rows="<<rows<<" T="<<T
+                                 <<" err="<<worst.error<<" tol="<<worst.tolerance
+                                 <<" at(t="<<worst.element/rows<<",r="<<worst.element%rows<<")\n";
+                        ++failures;
+                    }
                 }
 #endif
             }
@@ -975,15 +997,17 @@ int main(){
         for(std::size_t i=17;i<32;++i)CHECK(out[i]==0.0f);
     }
 
-    if(int8_route_seen){
-        const std::size_t compared=int8_exact_passes+int8_model_passes;
-        std::cout<<"note: the Q8_0 quant sweeps compared "<<compared<<" elements; "
-            <<int8_exact_passes<<" matched the exact double reference, "
-            <<int8_model_passes<<" matched the int8-activation model.\n"
-            "      The population is fixed by the sweep's shape list; only the exact/model split "
-            "moves when a build serves a shape from a different kernel.\n"
-            "      ZEN_BACKEND=cpu keeps the exact CPU-kernel bound and has no model split.\n";
+    if(int8_gates){
+        std::cout<<"note: "<<int8_gates<<" Q8_0 sweep gates compared against the "
+            "int8-activation model; the rest compared against the exact double reference.\n";
     }
+#if defined(ZEN_HAS_D3D12)
+    if(const char* backend=std::getenv("ZEN_BACKEND");backend&&std::strcmp(backend,"d3d12")==0&&
+       !d3d12_gemm_route_seen){
+        std::cout<<"SKIP: requested D3D12 core-test run had no eligible D3D12 GEMM dispatch\n";
+        return 77;
+    }
+#endif
     if(failures){std::cerr<<failures<<" test(s) failed\n";return 1;}
     std::cout<<"ZenInfer core tests: PASS\n";return 0;
 }

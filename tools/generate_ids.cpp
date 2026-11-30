@@ -7,8 +7,8 @@
 #include "zen/hip_backend.h"
 #endif
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
+#include <cstdlib>
 #include <charconv>
 #include <iostream>
 #include <string>
@@ -37,27 +37,65 @@ int main(int argc,char**argv){
     std::string error;
     zen::diag::reset_trace();zen::diag::reset_breadcrumbs();
     zen::diag::set_trace_enabled(true);zen::diag::set_breadcrumbs_enabled(true);
+#ifdef ZEN_HAS_D3D12
+    // Run the upload-heap read BEFORE the model is resident: once the loader has pulled the
+    // file through mmap, every later measurement of the same file is a warm-cache read and
+    // no longer comparable with the cold read upload_ms paid for.
+    const char* ds_env=std::getenv("ZEN_DSTORAGE");
+    const std::string ds_mode=ds_env?ds_env:"";
+    const bool ds_upload=ds_mode=="1"||ds_mode=="upload"||ds_mode=="all";
+    const bool ds_host=ds_mode=="host"||ds_mode=="all";
+    std::error_code ds_ec;
+    const auto ds_bytes=std::filesystem::file_size(argv[1],ds_ec);
+    const bool ds_file_ok=!ds_ec&&ds_bytes>0;
+    if(ds_upload){
+        const bool ok=ds_file_ok&&zen::d3d12::measure_dstorage_upload(
+            std::filesystem::path(argv[1]).wstring().c_str(),ds_bytes);
+        const auto& st=zen::d3d12::stats();
+        const double gb=static_cast<double>(st.dstorage_upload_bytes)/1e9;
+        const double first_ms=static_cast<double>(st.dstorage_upload_us)/1000.0;
+        const double warm_ms=static_cast<double>(st.dstorage_upload_warm_us)/1000.0;
+        std::cout<<"dstorage_upload: file->ReBAR GPU_UPLOAD buffer, 64 MiB chunks, no repack; ok="
+                 <<(ok?1:0)
+                 <<" MB="<<(st.dstorage_upload_bytes>>20)
+                 <<" first_ms="<<first_ms
+                 <<" first_GB_s="<<(first_ms>0.0?gb/(first_ms/1000.0):0.0)
+                 <<" warm_ms="<<warm_ms
+                 <<" warm_GB_s="<<(warm_ms>0.0?gb/(warm_ms/1000.0):0.0)
+                 <<" failures="<<st.dstorage_upload_failures<<"\n";
+    }
+#endif
     const auto load_start=std::chrono::steady_clock::now();
     auto model=zen::runtime::load_model_runtime(argv[1],nullptr,&error);
     const double load_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-load_start).count();
     if(!model){std::cerr<<"load failed: "<<error<<"\n";return 1;}
 #ifdef ZEN_HAS_D3D12
-    if(const char* ds=std::getenv("ZEN_DSTORAGE");ds&&ds[0]=='1'){
+    if(ds_upload){
+        const auto& st=zen::d3d12::stats();
+        const double first_ms=static_cast<double>(st.dstorage_upload_us)/1000.0;
+        const double up_ms=static_cast<double>(st.upload_us)/1000.0;
+        std::cout<<"dstorage_vs_upload: dstorage_first_ms="<<first_ms
+                 <<" upload_ms="<<up_ms
+                 <<" ratio="<<(up_ms>0.0?first_ms/up_ms:0.0)
+                 <<" upload_includes_repack="<<(st.repack_us?1:0)
+                 <<" (upload_ms also covers repack/staging/residency; dstorage_ms covers neither)\n";
+    }
+    if(ds_host){
         std::error_code ec;
         const auto bytes=std::filesystem::file_size(argv[1],ec);
         const bool ok=!ec&&bytes>0&&zen::d3d12::measure_dstorage_host_file(
             std::filesystem::path(argv[1]).wstring().c_str(),bytes);
         const auto& ds_stats=zen::d3d12::stats();
-        const double gb=static_cast<double>(ds_stats.dstorage_compare_bytes)/1e9;
+        const double measured_gb=static_cast<double>(ds_stats.dstorage_compare_bytes)/1e9;
         const double mmap_ms=static_cast<double>(ds_stats.mmap_read_us)/1000.0;
         const double ds_ms=static_cast<double>(ds_stats.dstorage_host_read_us)/1000.0;
-        std::cout<<"file_read_compare: full-file host-buffer reads, 3 alternating passes, "
-                    "setup excluded; not weight upload; ok="<<(ok?1:0)
+        std::cout<<"file_read_compare: full-file warm-cache host-buffer reads; 3 alternating passes; "
+                    "not weight upload; ok="<<(ok?1:0)
                  <<" MB_per_pass="<<(ds_stats.dstorage_compare_bytes/3>>20)
                  <<" mmap_ms="<<(mmap_ms/3.0)
-                 <<" mmap_GB_s="<<(mmap_ms>0?gb/(mmap_ms/1000.0):0.0)
+                 <<" mmap_GB_s="<<(mmap_ms>0?measured_gb/(mmap_ms/1000.0):0.0)
                  <<" dstorage_host_ms="<<(ds_ms/3.0)
-                 <<" dstorage_host_GB_s="<<(ds_ms>0?gb/(ds_ms/1000.0):0.0)
+                 <<" dstorage_host_GB_s="<<(ds_ms>0?measured_gb/(ds_ms/1000.0):0.0)
                  <<" failures="<<ds_stats.dstorage_compare_failures<<"\n";
     }
 #endif
@@ -132,6 +170,9 @@ int main(int argc,char**argv){
                  <<" stage_ms="<<(st.stage_us/1000)
                  <<" repack_ms="<<(st.repack_us/1000)
                  <<" transfer_ms="<<(st.transfer_us/1000)
+                 <<" residency_clears="<<st.residency_clears
+                 <<" residency_rejections="<<st.residency_rejections
+                 <<" fused_budget_skips="<<st.fused_mat_budget_skips
                  <<" fallbacks="<<st.fallbacks<<std::endl;
         if(st.dispatches){
             const double calls=static_cast<double>(st.dispatches);

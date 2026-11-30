@@ -78,6 +78,41 @@ repacking, D3D12 staging transfers and residency setup; they are not weight-load
 `file_read_compare` likewise excludes model loading, and the diagnostic is not wired into
 weight upload, which still uses the mapped-file/repack path.
 
+## DirectStorage into the ReBAR upload heap (`ZEN_DSTORAGE=1`)
+
+`ZEN_DSTORAGE=1` reads the whole file in 256 MiB chunks straight into a GPU_UPLOAD (ReBAR)
+buffer: one queue with the D3D12 device set, every chunk enqueued ahead of a single status
+marker, one submit and one wait per pass, two passes reusing the destination. It runs
+*before* the model loads so the read is not measuring a file the loader has already
+cached. Nothing is repacked.
+
+Llama-3.2-1B-Instruct Q8_0, 1259 MiB, three runs:
+
+| Path | Time | Rate |
+|---|---|---|
+| DirectStorage -> ReBAR buffer, first pass | 315-321 ms | 4.12-4.19 GB/s |
+| DirectStorage -> ReBAR buffer, warm pass | 305-312 ms | 4.23-4.31 GB/s |
+| Current upload path (`upload_ms`, complete) | **308-309 ms** | - |
+| ...of which repack | 95 ms | |
+| ...of which staging copy (`transfer_ms`, 68 ms) | | ~19 GB/s |
+
+The DirectStorage transfer on its own - no repack, no residency bookkeeping - is slower
+than the entire current upload path, which does repack. A loader built on it would pay the
+read (~315 ms) *and* the repack (~95 ms), around 400-410 ms against today's 308 ms: roughly
+30% worse. It is not worth wiring in.
+
+The ceiling is DirectStorage's, not the chunking: 16 MiB chunks gave 3.63-3.65 GB/s, 64 MiB
+4.09-4.16, 256 MiB 4.12-4.19, and the warm pass barely improves - it saturates at ~4.2 GB/s
+here while a plain `memcpy` from the mapping reaches 12.6 GB/s and the D3D12 staging copy
+~19 GB/s. DirectStorage is ~3x off the copy path it would replace, for either destination.
+
+Running the DirectStorage pass first perturbs the loader that follows it: `upload_ms` reads
+343-345 ms in that run against 308-309 ms without it (repack 129 ms vs 95 ms), so the
+comparison above uses the clean baseline. The upload-heap counters are separate
+(`dstorage_upload_bytes` / `_us` / `_warm_us`) and never feed `upload_us`.
+`ZEN_DSTORAGE=host` still runs the mmap-vs-host-buffer comparison, `ZEN_DSTORAGE=all` runs
+both.
+
 ## Defaults that produce these numbers
 
 - D3D12 GPU is **default-on** when a 12.1 device opens; opt out with

@@ -2444,6 +2444,21 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
     static const bool prefill_gpu_on = []{const char* e=std::getenv("ZEN_D3D12_PREFILL_GPU");return !(e&&e[0]=='0');}();
     const bool use_prefill_gpu = prefill_gpu_on&&T>=16&&config_.moe_expert_count==0;
 #endif
+    // ZEN_D3D12_PREFILL_ONE_SUBMIT=1: the merged layer chain keeps its command list open
+    // across layers, so a prefill pays one fence instead of one per layer. Measured fence
+    // latency over 16 layers: 125 us at T=64, 168 at T=128, 400 at T=512. Only the fully
+    // fused path can be carried - a layer that falls back to host work flushes the open
+    // list itself, and the layer after it starts a new one.
+    static const bool prefill_one_submit_gate = []{const char* e=std::getenv("ZEN_D3D12_PREFILL_ONE_SUBMIT");return e&&e[0]=='1';}();
+#if defined(ZEN_HAS_D3D12)
+    bool one_submit = prefill_one_submit_gate && use_prefill_gpu;
+    // Whether any layer actually joined a carried list: without one there is no deferred
+    // readback to validate, and prefill_x_finite() would describe an older call.
+    bool batch_used = false;
+    if (one_submit) one_submit = zen::d3d12::prefill_batch_begin();
+#else
+    const bool one_submit = false;
+#endif
     std::vector<float> prefill_cos,prefill_sin;
     std::size_t prefill_pairs=0;
     bool prefill_tables_built=false;
@@ -2902,7 +2917,11 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
                     ffn_args.attn_output_w=lo->raw;ffn_args.gate_w=lg->raw;ffn_args.up_w=lu->raw;
                     ffn_args.down_w=ldw->raw;ffn_args.norm_weight=lfn->values.data();
                     ffn_args.x=x.data();ffn_args.out=x.data();ffn_args.ffn_rows=F;
-                    ffn_args.keep_resident=(l+1<config_.layers);
+                    // In one-submit mode every layer stays resident: the carried list is
+                    // executed by the flush, after which the final residual is copied back
+                    // once. Copying per layer would mean mapping a readback buffer whose
+                    // copy has not executed yet.
+                    ffn_args.keep_resident=one_submit?true:(l+1<config_.layers);
                     layer_fused=true;
                 }
                 if(!front_off&&front_flash_on&&(use_prefill_gpu||front_i8_on)&&!config_.use_alibi&&
@@ -3440,7 +3459,10 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
             // The fused readback rejects non-finite rows while copying them back, in that
             // same pass; re-scanning the same 5.2 MB here cost 0.23 ms/layer at T=512.
 #ifdef ZEN_HAS_D3D12
-            if(!zen::d3d12::prefill_x_finite())return false;
+            if(ffn_fused_done&&one_submit){
+                // Nothing has been copied back yet: the carried list runs at the flush.
+                batch_used=true;
+            }else if(!zen::d3d12::prefill_x_finite())return false;
 #else
             if(!finite_values(x.data(),x.size()))return false;
 #endif
@@ -3745,6 +3767,15 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
         if(!finite_values(x.data(),x.size()))return false;
         }
     }
+    // Execute whatever the carried list holds before anything reads x: the output norm
+    // below normalises rows that, in one-submit mode, only the flush copies back.
+#if defined(ZEN_HAS_D3D12)
+    if(batch_used){
+        if(!zen::d3d12::prefill_batch_flush())return false;
+        // Same check the per-layer readback performs, applied once to the final output.
+        if(!zen::d3d12::prefill_x_finite())return false;
+    }
+#endif
     const auto* norm_weight=tensor("output_norm.weight");
     if(!norm_weight||norm_weight->values.size()!=E)return false;
     const auto* out_bias=tensor("output_norm.bias");
@@ -4936,8 +4967,18 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
         // models this never fires; prefill-side scans are unchanged.
         if(!std::isfinite(result.last_logits[next]))return fail("Non-finite logit for the selected token");
         zen::diag::breadcrumb(402,static_cast<std::int64_t>(prompt.size()+n),next);
-        if(on_tokens)on_tokens(result.token_ids);
-        if(!options.stop.empty()&&tokenizer_loaded_){std::string partial;if(tokenizer_.decode(result.token_ids,partial,true)){bool stopped=false;for(const auto& stop:options.stop)if(!stop.empty()&&partial.find(stop)!=std::string::npos){stopped=true;break;}if(stopped){result.stopped_on_stop=true;break;}}}
+        {
+            // The emitted-token callback decodes the whole sequence and writes it out, so
+            // it is host work inside the tail rather than part of the remainder.
+            zen::diag::Scope em("decode.emit",zen::diag::Phase::host);
+            if(on_tokens)on_tokens(result.token_ids);
+        }
+        {
+            // Stop matching re-decodes the sequence with specials for every candidate
+            // string, so it is measured apart from the emit it competes with.
+            zen::diag::Scope sc("decode.stopcheck",zen::diag::Phase::host);
+            if(!options.stop.empty()&&tokenizer_loaded_){std::string partial;if(tokenizer_.decode(result.token_ids,partial,true)){bool stopped=false;for(const auto& stop:options.stop)if(!stop.empty()&&partial.find(stop)!=std::string::npos){stopped=true;break;}if(stopped){result.stopped_on_stop=true;break;}}}
+        }
         if(next==config_.eos_token){result.stopped_on_eos=true;break;}
         if(n+1==max_new)break;
         const auto pos=static_cast<std::uint32_t>(prompt.size()+n);

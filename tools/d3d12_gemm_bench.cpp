@@ -36,6 +36,19 @@
 // Windows WMI/PDM counters on this driver report utilisation, not frequency. The
 // gate shape is the clock proxy for that reason - it is the one row the KV and
 // tile work must never move.
+//
+// Run log: every invocation appends one JSON object per (shape, tokens) to
+// bench-results/bench.jsonl next to the source tree, or to $BENCH_LOG when that is
+// set. ffn_down at T=512 has been quoted from 1.27 to 5.4 ms for the same kernel in
+// different sessions, and a wall of terminal text cannot settle which of those was
+// real. A record can: each line carries the UTC timestamp, the commit, whether the
+// tree was dirty, the adapter and its local budget, the clock probe, the kernel
+// knobs the environment selected, and the samples the median came from. Two
+// sessions are then compared by querying the file rather than by memory, e.g.
+//
+//   jq -r 'select(.shape=="ffn_down" and .tokens==512)
+//          | [.ts,.commit,.clock_mhz,.median_ms,.spread_pct] | @tsv' \
+//     bench-results/bench.jsonl | tail -20
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +56,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
+#include <ctime>
+#include <filesystem>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -80,6 +97,215 @@ struct Stats {
     bool unstable{};
 };
 
+std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 2);
+    out.push_back('"');
+    for (const char c : in) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof buf, "\\u%04x", c & 0xFF);
+                out += buf;
+            } else {
+                out.push_back(c);
+            }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string number(double v, const char* fmt) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, fmt, v);
+    return buf;
+}
+
+std::string utc_iso8601() {
+    const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
+}
+
+// First line of a command's output, trailing whitespace removed; empty when the
+// command is missing or fails. Used for git and for the optional clock probe, so
+// stderr is discarded rather than mixed into the captured text.
+std::string run_capture(const std::string& cmd) {
+#ifdef _WIN32
+    const std::string full = cmd + " 2>NUL";
+    FILE* p = _popen(full.c_str(), "r");
+#else
+    const std::string full = cmd + " 2>/dev/null";
+    FILE* p = popen(full.c_str(), "r");
+#endif
+    if (!p) return {};
+    std::string text;
+    char buf[256];
+    while (std::fgets(buf, sizeof buf, p)) text += buf;
+#ifdef _WIN32
+    _pclose(p);
+#else
+    pclose(p);
+#endif
+    const auto nl = text.find('\n');
+    if (nl != std::string::npos) text.resize(nl);
+    while (!text.empty() && (text.back() == '\r' || text.back() == ' ' || text.back() == '\t')) {
+        text.pop_back();
+    }
+    return text;
+}
+
+struct GitState {
+    std::string commit = "unknown";
+    bool dirty = false;
+};
+
+GitState git_state() {
+    GitState g;
+    const std::string head = run_capture("git rev-parse --short=12 HEAD");
+    bool hex = head.size() >= 7 && head.size() <= 40;
+    for (const char c : head) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) hex = false;
+    }
+    if (hex) g.commit = head;
+    g.dirty = !run_capture("git status --porcelain").empty();
+    return g;
+}
+
+// Core clock when a vendor tool can be asked. D3D12 exposes none and this driver's
+// WMI counters report utilisation rather than frequency (see the header), so the
+// field stays null on those setups and the gate row is the recorded clock proxy.
+double gpu_clock_mhz(std::string* source) {
+    const std::string smi = run_capture("nvidia-smi --query-gpu=clocks.sm --format=csv,noheader,nounits");
+    if (!smi.empty()) {
+        try {
+            const double mhz = std::stod(smi);
+            if (mhz > 0.0) {
+                *source = "nvidia-smi clocks.sm";
+                return mhz;
+            }
+        } catch (...) {
+        }
+    }
+    *source = "unavailable";
+    return 0.0;
+}
+
+std::string run_log_path() {
+    if (const char* e = std::getenv("BENCH_LOG")) {
+        if (e[0]) return e;
+    }
+    const std::string root = run_capture("git rev-parse --show-toplevel");
+    if (!root.empty()) return root + "/bench-results/bench.jsonl";
+    return "bench-results/bench.jsonl";
+}
+
+// One record per shape and token count, so a history query does not have to join.
+struct LogRow {
+    const char* shape{};
+    std::size_t rows{};
+    std::size_t cols{};
+    std::size_t tokens{};
+    Stats stats{};
+    double tflops{};
+    std::vector<double> samples{};
+};
+
+struct RunMeta {
+    std::string timestamp;
+    long long unix_ms{};
+    GitState git{};
+    std::string adapter = "(unknown)";
+    long long mem_used_mib{};
+    long long mem_budget_mib{};
+    double clock_mhz{};
+    std::string clock_source = "unavailable";
+    std::size_t tokens{};
+    int iters{};
+    std::size_t reps{};
+    int runs{};
+    unsigned spacing_s{};
+    double spread_limit_pct{};
+    double gate_median_ms{};
+};
+
+bool append_run_log(const std::string& path, const RunMeta& m, const std::vector<LogRow>& rows) {
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    FILE* f = std::fopen(path.c_str(), "ab");
+    if (!f) return false;
+
+    const char* keys[] = {"ZEN_BACKEND", "ZEN_D3D12_GEMM_I8", "ZEN_D3D12_GEMM_I8_SPLITK",
+                          "ZEN_D3D12_DP4A", "ZEN_D3D12_GEMM_T", "ZEN_D3D12_GEMM_V3",
+                          "ZEN_D3D12_GEMM_FUSED", "ZEN_D3D12_NO_READBACK"};
+    std::string env;
+    for (const char* k : keys) {
+        const char* v = std::getenv(k);
+        if (!v) continue;
+        if (!env.empty()) env += ',';
+        env += json_escape(k) + ":" + json_escape(v);
+    }
+
+    std::string prefix = "{\"schema\":\"zen-bench/1\"";
+    prefix += ",\"ts\":" + json_escape(m.timestamp);
+    prefix += ",\"unix_ms\":" + std::to_string(m.unix_ms);
+    prefix += ",\"commit\":" + json_escape(m.git.commit);
+    prefix += ",\"dirty\":" + std::string(m.git.dirty ? "true" : "false");
+    prefix += ",\"adapter\":" + json_escape(m.adapter);
+    prefix += ",\"mem_used_mib\":" + std::to_string(m.mem_used_mib);
+    prefix += ",\"mem_budget_mib\":" + std::to_string(m.mem_budget_mib);
+    prefix += ",\"clock_mhz\":" +
+              (m.clock_mhz > 0.0 ? number(m.clock_mhz, "%.1f") : std::string("null"));
+    prefix += ",\"clock_source\":" + json_escape(m.clock_source);
+    prefix += ",\"env\":{" + env + "}";
+    prefix += ",\"tokens\":" + std::to_string(m.tokens);
+    prefix += ",\"iters\":" + std::to_string(m.iters);
+    prefix += ",\"reps\":" + std::to_string(m.reps);
+    prefix += ",\"runs\":" + std::to_string(m.runs);
+    prefix += ",\"spacing_s\":" + std::to_string(m.spacing_s);
+    prefix += ",\"spread_limit_pct\":" + number(m.spread_limit_pct, "%.0f");
+    prefix += ",\"gate_median_ms\":" +
+              (m.gate_median_ms > 0.0 ? number(m.gate_median_ms, "%.4f") : std::string("null"));
+
+    std::size_t written = 0;
+    for (const LogRow& r : rows) {
+        std::string line = prefix;
+        line += ",\"shape\":" + json_escape(r.shape);
+        line += ",\"rows\":" + std::to_string(r.rows);
+        line += ",\"cols\":" + std::to_string(r.cols);
+        line += ",\"median_ms\":" + number(r.stats.median, "%.4f");
+        line += ",\"tflops\":" + number(r.tflops, "%.2f");
+        line += ",\"min_ms\":" + number(r.stats.lo, "%.4f");
+        line += ",\"max_ms\":" + number(r.stats.hi, "%.4f");
+        line += ",\"spread_pct\":" + number(r.stats.spread_pct, "%.1f");
+        line += ",\"unstable\":" + std::string(r.stats.unstable ? "true" : "false");
+        line += ",\"samples_ms\":[";
+        for (std::size_t i = 0; i < r.samples.size(); ++i) {
+            if (i) line += ',';
+            line += number(r.samples[i], "%.4f");
+        }
+        line += "]}\n";
+        if (std::fwrite(line.data(), 1, line.size(), f) == line.size()) ++written;
+    }
+    std::fclose(f);
+    return written == rows.size() && !rows.empty();
+}
+
 Stats summarise(std::vector<double> v, double limit_pct) {
     Stats s;
     if (v.empty()) return s;
@@ -112,11 +338,25 @@ int main(int argc, char** argv) {
     }
 
     struct Shape { std::size_t rows, cols; const char* name; };
+    // big8192 is the control for ffn-down's collapse: same 8192-deep K as down,
+    // but 8192 rows instead of 2048. attn_q is the other control - same 2048 rows
+    // and the same 16x4 workgroup grid at T=512, but a quarter of the K extent.
+    // Between them, K and row count are separated.
     const Shape shapes[] = {
         {8192, 2048, "ffn_gate"},
         {8192, 2048, "ffn_up"},
         {2048, 8192, "ffn_down"},
+        // down_half is down with the K extent halved and its rows and grid unchanged:
+        // if its cost is half of ffn_down's the kernel scales with the activation
+        // stream, and if it matches, the cost is per token tile rather than per column.
+        {2048, 4096, "down_half"},
+        // down_wide is ffn_down with twice the row tiles and the same K stride: if it
+        // costs 2x down the per-workgroup cost is set by the K=8192 activation stride
+        // and more parallelism cannot help; if it costs less, the 64-workgroup grid is
+        // the limit and a split-K would.
+        {4096, 8192, "down_wide"},
         {2048, 2048, "attn_q"},
+        {8192, 8192, "big8192"},
     };
 
     // Init lazily here so the header can name the adapter and its budget; without
@@ -134,7 +374,27 @@ int main(int argc, char** argv) {
     }
     std::printf("\n\n");
 
+    RunMeta meta;
+    meta.timestamp = utc_iso8601();
+    meta.unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+    meta.git = git_state();
+    if (ai && ai->name[0]) meta.adapter = ai->name;
+    if (ai && ai->local_budget) {
+        meta.mem_budget_mib = static_cast<long long>(ai->local_budget >> 20);
+        meta.mem_used_mib = static_cast<long long>(ai->local_usage >> 20);
+    }
+    meta.clock_mhz = gpu_clock_mhz(&meta.clock_source);
+    meta.tokens = tokens;
+    meta.iters = iters;
+    meta.reps = reps;
+    meta.runs = runs;
+    meta.spacing_s = spacing_s;
+    meta.spread_limit_pct = kSpreadLimitPct;
+
     std::mt19937 rng(7);
+    std::vector<LogRow> rows;
     double gate_median = 0.0;
     double down_median = 0.0;
     bool any_unstable = false;
@@ -183,6 +443,7 @@ int main(int argc, char** argv) {
                     "min=%6.3f max=%6.3f spread=%5.1f%%%s\n",
                     sh.name, sh.rows, sh.cols, tokens, s.median, tflops,
                     s.lo, s.hi, s.spread_pct, s.unstable ? "  UNSTABLE" : "");
+        rows.push_back(LogRow{sh.name, sh.rows, sh.cols, tokens, s, tflops, per_run});
     }
 
     if (gate_median > 0.0 && down_median > 0.0) {
@@ -193,6 +454,17 @@ int main(int argc, char** argv) {
     if (any_unstable) {
         std::printf("at least one shape spread more than %.0f%%: quote the ratio, or "
                     "re-run when the machine is quieter\n", kSpreadLimitPct);
+    }
+
+    meta.gate_median_ms = gate_median;
+    const std::string log = run_log_path();
+    if (!rows.empty()) {
+        if (append_run_log(log, meta, rows)) {
+            std::printf("logged %zu rows to %s\n", rows.size(), log.c_str());
+        } else {
+            std::fprintf(stderr, "WARNING: could not append the run log at %s\n",
+                         log.c_str());
+        }
     }
     return 0;
 }
