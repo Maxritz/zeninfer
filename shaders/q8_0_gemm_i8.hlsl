@@ -85,7 +85,14 @@ RWStructuredBuffer<float> yvec   : register(u0);  // [token][rows]
 
 #define TM 128u                    // tokens per workgroup tile (two 64-token subtiles)
 #define TS 64u                     // tokens per subtile
-#define RM 128u                    // rows per workgroup tile
+// Rows per workgroup tile. Each thread owns 8 rows, so the thread count follows it:
+// 128 rows = 256 threads, 256 rows = 512 threads. Kept as a define so the same source
+// compiles the narrow and the deep-row variant; the hosts must match it in the
+// dispatch geometry.
+#ifndef ROWS_PER_GROUP
+#define ROWS_PER_GROUP 128
+#endif
+#define RM (ROWS_PER_GROUP * 1u)   // rows per workgroup tile
 #define KC 32u                     // columns per K step: exactly one Q8_0 block
 #define KG (KC / 4u)               // 8 four-byte groups: one dp4a each
 #define WSTRIDE (RM + 4u)          // 132 uints per group row
@@ -96,7 +103,7 @@ groupshared uint  xs[KG][XSTRIDE];   // int8 activation groups [group][token]
 groupshared float wsc[RM];           // weight block scale per row
 groupshared float xsc[TM];           // activation block scale per token
 
-[numthreads(16, 16, 1)]
+[numthreads(16, (ROWS_PER_GROUP / 8), 1)]
 void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
     // SV_GroupThreadID is uint3. Declaring it as a scalar uint silently binds only .x,
@@ -202,10 +209,20 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 #endif
         }
 
-        // ---- block maximum over the four threads that share this token: xor within
-        // the quad, which is the same four consecutive lanes on wave32 and wave64.
+        // ---- stage the current block. Safe to write here: the barrier at the end of
+        // the previous iteration means every thread has finished reading the stage.
+        ws[w_g0 + 0u][w_srow] = wp.x;
+        ws[w_g0 + 1u][w_srow] = wp.y;
+        ws[w_g0 + 2u][w_srow] = wp.z;
+        ws[w_g0 + 3u][w_srow] = wp.w;
+        wsc[w_srow] = wscale;
+
+        // ---- one pass per subtile: the block maximum over the four threads that share
+        // this token (xor within the quad, the same four consecutive lanes on wave32
+        // and wave64), then the scale and the quantisation of the row already in
+        // registers. A masked subtile has xv = 0, so it stages zeros instead of
+        // whatever the previous iteration left in xs.
         const uint lane = WaveGetLaneIndex();
-        float amax[2];
         [unroll]
         for (uint s = 0; s < 2; ++s)
         {
@@ -217,17 +234,28 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 m0 = m > m0 ? m : m0;
             }
             m0 = max(m0, WaveReadLaneAt(m0, lane ^ 1u));
-            amax[s] = max(m0, WaveReadLaneAt(m0, lane ^ 2u));
+            const float amax = max(m0, WaveReadLaneAt(m0, lane ^ 2u));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const uint xt = x_stok + s * TS;
+            xsc[xt] = amax > 0.0f ? amax / 127.0f : 0.0f;
+            uint xq0 = 0u;
+            uint xq1 = 0u;
+            [unroll]
+            for (uint j = 0; j < 4; ++j)
+            {
+                const float v0 = min(max(xv[s][j] * inv, -127.0f), 127.0f);
+                const float v1 = min(max(xv[s][j + 4u] * inv, -127.0f), 127.0f);
+                xq0 |= ((uint)((int)round(v0) & 0xFF)) << (j * 8u);
+                xq1 |= ((uint)((int)round(v1) & 0xFF)) << (j * 8u);
+            }
+            xs[x_g0 + 0u][xt] = xq0;
+            xs[x_g0 + 1u][xt] = xq1;
         }
 
-        float inv[2];
-        [unroll]
-        for (uint s = 0; s < 2; ++s)
-        {
-            inv[s] = amax[s] > 0.0f ? 127.0f / amax[s] : 0.0f;
-        }
-
-        // ---- prefetch block b + 1 before anything blocks on the current block.
+        // ---- prefetch block b + 1 here, after the reduction: the folded pass above
+        // keeps amax out of a staging array, and issuing the next block's load this
+        // late keeps wp_next alive only across the barrier and the dots, which is the
+        // live range the pre-fold ordering had.
         uint4 wp_next = wp;
         float wscale_next = wscale;
 #if !I8_ABLATE_NO_GLOBAL
@@ -237,33 +265,6 @@ void GemmQ8_0I8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             wscale_next = sbuf[s_base + b + 1u];
         }
 #endif
-
-        // ---- stage the current block. Safe to write here: the barrier at the end of
-        // the previous iteration means every thread has finished reading the stage.
-        ws[w_g0 + 0u][w_srow] = wp.x;
-        ws[w_g0 + 1u][w_srow] = wp.y;
-        ws[w_g0 + 2u][w_srow] = wp.z;
-        ws[w_g0 + 3u][w_srow] = wp.w;
-        wsc[w_srow] = wscale;
-
-        [unroll]
-        for (uint s = 0; s < 2; ++s)
-        {
-            const uint xt = x_stok + s * TS;
-            xsc[xt] = amax[s] > 0.0f ? amax[s] / 127.0f : 0.0f;
-            uint xq0 = 0u;
-            uint xq1 = 0u;
-            [unroll]
-            for (uint j = 0; j < 4; ++j)
-            {
-                const float v0 = min(max(xv[s][j] * inv[s], -127.0f), 127.0f);
-                const float v1 = min(max(xv[s][j + 4u] * inv[s], -127.0f), 127.0f);
-                xq0 |= ((uint)((int)round(v0) & 0xFF)) << (j * 8u);
-                xq1 |= ((uint)((int)round(v1) & 0xFF)) << (j * 8u);
-            }
-            xs[x_g0 + 0u][xt] = xq0;
-            xs[x_g0 + 1u][xt] = xq1;
-        }
 
         GroupMemoryBarrierWithGroupSync();
 
