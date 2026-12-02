@@ -546,10 +546,17 @@ static bool gemv_q8_0_avx2_int8(const std::uint8_t* weights, const float* x, flo
             // |w| * (a * sign(w)) == w * a, in the unsigned-x-signed form maddubs
             // needs. |w| <= 128 and |a| <= 127, so a pair sum stays under 32767 and
             // the int16 intermediate cannot saturate.
-            const __m256i aw = _mm256_sign_epi8(qw, qw);
-            const __m256i sa = _mm256_sign_epi8(qa, qw);
-            const __m256i p16 = _mm256_maddubs_epi16(aw, sa);
-            const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+            __m256i p32;
+            if (zen::cpu_has_avx_vnni()) {
+                // Signed x signed int8 dot into int32 (AVX-VNNI). Numerically
+                // identical to the maddubs formulation below, but one instruction.
+                p32 = _mm256_dpbssd_epi32(_mm256_setzero_si256(), qw, qa);
+            } else {
+                const __m256i aw = _mm256_sign_epi8(qw, qw);
+                const __m256i sa = _mm256_sign_epi8(qa, qw);
+                const __m256i p16 = _mm256_maddubs_epi16(aw, sa);
+                p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+            }
             acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(p32), acc);
         }
         y[r] = hsum_ps256(acc);
@@ -761,7 +768,12 @@ void rms_norm_avx2(const float* x, const float* weight, float* y, std::size_t n,
     _mm256_store_pd(lanes,total_pd);
     double ss=lanes[0]+lanes[1]+lanes[2]+lanes[3];
     for(;i<n;++i) ss+=double(x[i])*x[i];
-    const float inv=1.0f/std::sqrt(static_cast<float>(ss/double(n))+eps);
+    const float var=static_cast<float>(ss/double(n))+eps;
+    __m128 vx=_mm_set_ss(var);
+    __m128 vy=_mm_rsqrt_ss(vx);
+    __m128 t=_mm_mul_ss(vx,_mm_mul_ss(vy,vy));
+    __m128 nr=_mm_sub_ss(_mm_set_ss(1.5f),_mm_mul_ss(_mm_set_ss(0.5f),t));
+    const float inv=_mm_cvtss_f32(_mm_mul_ss(vy,nr));
     const __m256 vinv=_mm256_set1_ps(inv);
     for(std::size_t j=0;j+7<n;j+=8)
         _mm256_storeu_ps(y+j,_mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x+j),vinv),

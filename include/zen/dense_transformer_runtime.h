@@ -129,6 +129,7 @@ public:
 
     struct PrefixCache {
         std::vector<std::uint32_t> tokens;
+        std::uint64_t sha256[4]{};  // SHA-NI hash of prompt tokens for fast prefix-cache rejection
         std::vector<std::vector<float>> key;
         std::vector<std::vector<float>> value;
         std::vector<float> logits;

@@ -163,5 +163,10 @@ bool gemm_q6k_kblk_avx2(const std::uint8_t* weights, const float* input, float* 
 #endif
 
 bool cpu_has_avx2_fma() noexcept;
+bool cpu_has_avx_vnni() noexcept;
+bool cpu_has_bmi1() noexcept;
+bool cpu_has_bmi2() noexcept;
+bool cpu_has_adx() noexcept;
+bool cpu_has_aes() noexcept;
 KernelSet select_kernels(bool force_scalar = false) noexcept;
 }

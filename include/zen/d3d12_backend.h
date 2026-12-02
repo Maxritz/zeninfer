@@ -100,6 +100,10 @@ const Stats& stats() noexcept;
 // current run. Only populated when ZEN_D3D12_TRACE=1; otherwise it says so.
 void trace_report();
 
+// Debug-only: copies one layer of the device KV cache back to the host so a
+// harness can prove where a store landed. Not part of the backend contract.
+bool debug_read_kv(std::size_t layer, float* k, float* v) noexcept;
+
 // Weights stay resident in VRAM, keyed by the host pointer the loader handed out.
 // Q8_0 rows are repacked on upload because a raw GGML block is 34 bytes, which
 // leaves every odd block index misaligned for a ByteAddressBuffer load.

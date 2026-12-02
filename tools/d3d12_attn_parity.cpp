@@ -154,6 +154,10 @@ int main() {
     ok = run(32, 8, 64, 32, 32, 8, 20261111u) && ok;
     // A single KV head shared by every query head (MQA).
     ok = run(8, 1, 16, 8, 12, 5, 20261112u) && ok;
+    // SmolLM-135M real shape: heads=9, kv_heads=3 gives GQA group 3, which is not a
+    // power of two and was the only group size the model actually uses but this
+    // harness never covered. Solves 0..8 to catch a mis-mapped kv head.
+    ok = run(9, 3, 64, 32, 8192, 8, 20261115u) && ok;
     // Adjacent-pairs layout (llama.cpp NORM rope, RopeParams.pad0=1). Regression
     // guard for the RoPE pairing-convention fix (RUN-004).
     ok = run(4, 2, 8, 4, 16, 6, 20261113u, true) && ok;

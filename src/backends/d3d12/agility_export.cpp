@@ -12,11 +12,12 @@
 // report which runtime is actually loaded.
 extern "C" {
 
-// 722 == Agility SDK 1.722.0-preview, the package provided alongside this project.
-__declspec(dllexport) extern const unsigned int D3D12SDKVersion = 722;
+// 0 == inbox runtime (Intel integrated driver path on this laptop). Agility 1.722
+// fails D3D12CreateDevice with D3D12_ERROR_INVALID_REDIST when loaded after the
+// system d3d12.dll, so use the inbox runtime here.
+__declspec(dllexport) extern const unsigned int D3D12SDKVersion = 0;
 
-// Relative to the executable. D3D12Core.dll is copied next to the binaries at build
-// time, so the current directory is the only place it needs to be found.
+// Relative to the executable.
 __declspec(dllexport) extern const char* D3D12SDKPath = ".\\";
 
 }  // extern "C"

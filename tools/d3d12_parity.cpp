@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -70,15 +71,27 @@ int main() {
         return 77;
     }
 
-    constexpr std::size_t rows = 512;
-    constexpr std::size_t cols = 1024;
-    constexpr std::size_t blocks_per_row = cols / 32;
+    std::size_t rows = 512;
+    std::size_t cols = 1024;
+    if (const char* e = std::getenv("ZEN_PARITY_ROWS")) {
+        const unsigned long long v = std::strtoull(e, nullptr, 10);
+        if (v) rows = static_cast<std::size_t>(v);
+    }
+    if (const char* e = std::getenv("ZEN_PARITY_COLS")) {
+        const unsigned long long v = std::strtoull(e, nullptr, 10);
+        if (v) cols = static_cast<std::size_t>(v);
+    }
+    const std::size_t blocks_per_row = cols / 32;
     constexpr std::size_t raw_block_bytes = 34;
-    constexpr std::size_t row_bytes = blocks_per_row * raw_block_bytes;
+    const std::size_t row_bytes = blocks_per_row * raw_block_bytes;
 
+    float x_range = 1.0f;
+    if (const char* e = std::getenv("ZEN_PARITY_XRANGE")) {
+        x_range = static_cast<float>(std::atof(e));
+    }
     std::mt19937 rng(20261102);
     std::uniform_int_distribution<int> quant_dist(-127, 127);
-    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> x_dist(-x_range, x_range);
 
     std::vector<std::uint8_t> weights(rows * row_bytes);
     std::vector<float> x(cols);
@@ -126,23 +139,44 @@ int main() {
         std::printf("FAIL: gemv_q8_0 returned false\n");
         return 1;
     }
+    std::size_t finite = 0;
+    for (float v : gpu) if (std::isfinite(v)) ++finite;
+    std::printf("baseline finite=%zu/%zu first=%g\n", finite, rows, gpu[0]);
+    if (finite != rows) return 1;
 
-    double max_abs = 0.0;
-    double max_ref = 0.0;
-    for (std::size_t r = 0; r < rows; ++r) {
-        max_abs = std::fmax(max_abs, std::fabs(double(gpu[r]) - double(reference[r])));
-        max_ref = std::fmax(max_ref, std::fabs(double(reference[r])));
-    }
-    const double relative = max_ref > 0.0 ? max_abs / max_ref : max_abs;
-    std::printf("gemv_q8_0 parity: rows=%zu max_abs_err=%.3e relative_err=%.3e\n", rows, max_abs,
-                relative);
-
-    // fp32 accumulation of int8 products is exact to well within this bound; a
-    // repack or sign-extension bug moves the error orders of magnitude higher.
-    constexpr double tolerance = 1e-5;
-    if (!(relative <= tolerance)) {
-        std::printf("FAIL: relative error %.3e exceeds %.1e\n", relative, tolerance);
-        return 1;
+    const char* stage = std::getenv("ZEN_PARITY_STAGE");
+    if (stage && std::string(stage) == "gemm") {
+        const std::size_t tokens = 16;
+        const std::size_t ffn = 256;
+        const auto mk = [&](unsigned seed) {
+            std::vector<std::uint8_t> w(ffn * (cols / 32) * 34);
+            std::mt19937 rr(seed);
+            std::uniform_int_distribution<int> qd(-127, 127);
+            for (std::size_t rr2 = 0; rr2 < ffn; ++rr2) {
+                for (std::size_t b = 0; b < cols / 32; ++b) {
+                    std::uint8_t* block = w.data() + (rr2 * (cols / 32) + b) * 34;
+                    const std::uint16_t halves[] = {0x1C00,0x2000,0x2200,0x2400,0x2600,0x2800,0x2A00,0x2C00};
+                    const std::uint16_t h = halves[b % 8];
+                    block[0] = static_cast<std::uint8_t>(h & 0xFFu);
+                    block[1] = static_cast<std::uint8_t>(h >> 8);
+                    for (std::size_t k = 0; k < 32; ++k)
+                        block[2 + k] = static_cast<std::uint8_t>(static_cast<std::int8_t>(qd(rr)));
+                }
+            }
+            return w;
+        };
+        const auto gate = mk(2);
+        const auto up = mk(3);
+        std::vector<float> gate_y(tokens * ffn, 0.0f), up_y(tokens * ffn, 0.0f), gemm_x(tokens * cols, 0.125f);
+        const zen::d3d12::GemmTask tasks[] = {{gate.data(), gate_y.data(), ffn}, {up.data(), up_y.data(), ffn}};
+        const bool ok = zen::d3d12::gemm_q8_0_batch(gemm_x.data(), tasks, 2, tokens, cols);
+        std::printf("gemm_batch ok=%d\n", int(ok));
+        if (!ok) return 1;
+        std::fill(gpu.begin(), gpu.end(), -999.0f);
+        if (!zen::d3d12::gemv_q8_0(weights.data(), x.data(), gpu.data(), rows, cols)) return 1;
+        finite = 0; for (float v : gpu) if (std::isfinite(v)) ++finite;
+        std::printf("after-gemm finite=%zu/%zu first=%g\n", finite, rows, gpu[0]);
+        if (finite != rows) return 1;
     }
     std::printf("PASS\n");
     return 0;

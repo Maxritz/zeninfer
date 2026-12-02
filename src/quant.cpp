@@ -131,12 +131,22 @@ std::uint16_t float_to_half(float value) noexcept {
  *     high nibble of q[j+4] (bits 4‑7) + low two bits of q[j] (bits 6‑7) form the min.
  */
 void k_scale_min(unsigned j,const std::uint8_t* q,std::uint8_t& scale,std::uint8_t& min) noexcept {
-    if(j<4){
-        scale=std::uint8_t(q[j]&63u);
-        min=std::uint8_t(q[j+4]&63u);
+    if(zen::cpu_has_bmi1()){
+        if(j<4){
+            scale=static_cast<std::uint8_t>(_bextr_u32(q[j],0,6));
+            min=static_cast<std::uint8_t>(_bextr_u32(q[j+4],0,6));
+        }else{
+            scale=static_cast<std::uint8_t>(_bextr_u32(q[j+4],0,4)|(_bextr_u32(q[j-4],6,2)<<4));
+            min=static_cast<std::uint8_t>(_bextr_u32(q[j+4],4,4)|(_bextr_u32(q[j],6,2)<<4));
+        }
     }else{
-        scale=std::uint8_t((q[j+4]&0x0fu)|((q[j-4]>>6)<<4));
-        min=std::uint8_t((q[j+4]>>4)|((q[j]>>6)<<4));
+        if(j<4){
+            scale=std::uint8_t(q[j]&63u);
+            min=std::uint8_t(q[j+4]&63u);
+        }else{
+            scale=std::uint8_t((q[j+4]&0x0fu)|((q[j-4]>>6)<<4));
+            min=std::uint8_t((q[j+4]>>4)|((q[j]>>6)<<4));
+        }
     }
 }
 
@@ -599,7 +609,7 @@ bool dequantize(const Format& f,const std::uint8_t* src,std::size_t n,float* dst
                 const float db=d*(0.5f+float(aux[1]>>28))*0.25f;
                 for(std::size_t l=0;l<4;++l){
                     const auto* grid=reinterpret_cast<const std::uint8_t*>(&detail::iq2xxs_grid[aux8[l]]);
-                    const std::uint8_t signs=detail::ksigns_iq2xs[(aux[1]>>(7*l))&127u];
+                    const std::uint8_t signs=detail::ksigns_iq2xs[zen::cpu_has_bmi2()?static_cast<std::uint8_t>(_pext_u32(aux[1],0x7Fu<<(7*l))):static_cast<std::uint8_t>((aux[1]>>(7*l))&127u)];
                     for(unsigned j=0;j<8;++j)dst[b*256+out+j]=db*float(grid[j])*((signs&detail::kmask_iq2xs[j])?-1.0f:1.0f);
                     out+=8;
                 }

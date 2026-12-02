@@ -7,9 +7,11 @@ option(ZEN_BUILD_SERVER "Build OpenAI-compatible HTTP server" ON)
 option(ZEN_BUILD_TESTS "Build test executables" ON)
 option(ZEN_BUILD_D3D12 "Build the Direct3D 12.1 compute backend (Windows/MSVC)" OFF)
 option(ZEN_BUILD_HIP "Build the AMD HIP (ROCm) compute backend" OFF)
-set(ZEN_D3D12_AGILITY_DIR "H:/llamadx/update/microsoft.direct3d.d3d12.1.722.0-preview" CACHE PATH
+set(ZEN_DXC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../dxstuff/dxc-rel/bin/x64" CACHE PATH
+    "Directory containing dxc.exe used to compile the backend's shaders")
+set(ZEN_D3D12_AGILITY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../dxstuff/agility" CACHE PATH
     "DirectX Agility SDK package root (enables D3D12_OPTIONS16 / GPU upload heaps)")
-set(ZEN_DSTORAGE_DIR "H:/llamadx/update/microsoft.direct3d.directstorage.1.4.0-preview1-2603.504" CACHE PATH
+set(ZEN_DSTORAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../dxstuff/directstorage" CACHE PATH
     "DirectStorage package root (native/include + native/lib/x64); enables ZEN_HAS_DSTORAGE")
 set(ZEN_HIP_ROCM_DIR "" CACHE PATH "ROCm install root containing bin/hipcc")
 set(ZEN_HIP_ARCH "gfx1201" CACHE STRING "AMDGPU target for the HIP kernels")
@@ -22,7 +24,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
-add_library(zen_core STATIC src/cpu_features.cpp src/attention.cpp src/compute_pool.cpp src/diagnostics.cpp src/resource_governor.cpp src/model_ir.cpp src/chat_template.cpp src/execution_planner.cpp src/quant.cpp src/gguf.cpp src/tokenizer.cpp kernels/scalar.cpp)
+add_library(zen_core STATIC src/cpu_features.cpp src/attention.cpp src/compute_pool.cpp src/diagnostics.cpp src/resource_governor.cpp src/model_ir.cpp src/chat_template.cpp src/execution_planner.cpp src/quant.cpp src/gguf.cpp src/tokenizer.cpp src/expert_cache.cpp kernels/scalar.cpp)
 target_include_directories(zen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(zen_core PUBLIC Threads::Threads)
 target_compile_definitions(zen_core PUBLIC ZEN_VERSION="0.4.5-alpha")
@@ -33,173 +35,97 @@ else()
   target_compile_options(zen_core PRIVATE -O3 -Wall -Wextra -Wpedantic)
 endif()
 
-# --- Direct3D 12.1 compute backend ------------------------------------------
-# Shaders compile to DXIL at build time through dxc and are embedded as byte
-# arrays, so the executables need neither loose .cso files nor dxcompiler.dll.
+# --- Direct3D 12 compute backend (Windows/MSVC) ------------------------------
+# Shaders compile to DXIL at build time with dxc and are embedded as byte arrays,
+# so executables need neither loose .cso files nor dxcompiler.dll.
 if(ZEN_BUILD_D3D12)
   if(NOT WIN32)
     message(WARNING "ZEN_BUILD_D3D12 ignored: Direct3D 12 is Windows-only")
   else()
-    find_program(ZEN_DXC_EXECUTABLE NAMES dxc dxc.exe HINTS "${ZEN_DXC_DIR}" "$ENV{ZEN_DXC_DIR}")
+    find_program(ZEN_DXC_EXECUTABLE NAMES dxc dxc.exe
+      HINTS "${ZEN_DXC_DIR}" "$ENV{ZEN_DXC_DIR}")
     find_package(Python3 COMPONENTS Interpreter)
     if(NOT ZEN_DXC_EXECUTABLE OR NOT Python3_Interpreter_FOUND)
       message(WARNING "ZEN_BUILD_D3D12 disabled: needs dxc.exe (set ZEN_DXC_DIR) and Python 3")
     else()
       set(ZEN_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated")
       file(MAKE_DIRECTORY "${ZEN_SHADER_OUT}")
+      set(ZEN_SHADER_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx")
       set(ZEN_D3D12_SHADER_HEADERS)
-      
-      # q8_0_gemv_dp4a: Shader Model 6.4 for dot4add_i8packed (decode DP4A).
-      set(cso_dp4a "${ZEN_SHADER_OUT}/q8_0_gemv_dp4a.cso")
-      set(header_dp4a "${ZEN_SHADER_OUT}/q8_0_gemv_dp4a_cso.h")
-      add_custom_command(
-        OUTPUT "${header_dp4a}"
-        COMMAND "${ZEN_DXC_EXECUTABLE}" -T cs_6_4 -E GemvQ8_0Dp4a -O3 -Fo "${cso_dp4a}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemv_dp4a.hlsl"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-                "${cso_dp4a}" "${header_dp4a}" kQ8_0GemvDp4aCso
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemv_dp4a.hlsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-        COMMENT "Compiling D3D12 shader q8_0_gemv_dp4a (cs_6_4)"
-        VERBATIM)
-      list(APPEND ZEN_D3D12_SHADER_HEADERS "${header_dp4a}")
-      
-      # q8_0_gemv: the fp32 decode GEMV (parity path). Compiled to kQ8_0GemvCso.
-      # It is the only CSO compiled from this source; the int8 DP4A variant is a
-      # separate shader (q8_0_gemv_dp4a.hlsl above), never a fallback symbol of this one.
-      set(cso_fp32 "${ZEN_SHADER_OUT}/q8_0_gemv_fp32.cso")
-      set(header_fp32 "${ZEN_SHADER_OUT}/q8_0_gemv_fp32_cso.h")
-      add_custom_command(
-        OUTPUT "${header_fp32}"
-        COMMAND "${ZEN_DXC_EXECUTABLE}" -T cs_6_0 -E GemvQ8_0 -O3 -Fo "${cso_fp32}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemv.hlsl"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-                "${cso_fp32}" "${header_fp32}" kQ8_0GemvCso
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemv.hlsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-        COMMENT "Compiling D3D12 shader q8_0_gemv (cs_6_0)"
-        VERBATIM)
-      list(APPEND ZEN_D3D12_SHADER_HEADERS "${header_fp32}")
 
+      # One entry point per kernel. Every shader targets cs_6_0 so the binary runs
+      # on the widest set of D3D12 devices; capability differences are handled by
+      # the backend choosing kernels, never by requiring a newer shader model.
+      set(ZEN_DX_SHADERS
+        "q8_matvec|MatVecQ8|kDxMatVecQ8"
+        "q8_matmul|MatMulQ8|kDxMatMulQ8"
+        "elementwise|RmsNorm|kDxRmsNorm"
+        "elementwise|SiluMul|kDxSiluMul"
+        "elementwise|AddN|kDxAddN"
+        "elementwise|Scale|kDxScale"
+        "rope|Rope|kDxRope"
+        "attention|Attention|kDxAttention"
+        "kv_store|KvStore|kDxKvStore"
+        "kquant|MatMulKQuant|kDxKQuant")
 
-
-
-
-      set(cso_quant "${ZEN_SHADER_OUT}/quantize_acts.cso")
-      set(header_quant "${ZEN_SHADER_OUT}/quantize_acts_cso.h")
-      add_custom_command(
-        OUTPUT "${header_quant}"
-        COMMAND "${ZEN_DXC_EXECUTABLE}" -T cs_6_0 -E QuantizeActs -O3 -Fo "${cso_quant}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quantize_acts.hlsl"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-                "${cso_quant}" "${header_quant}" kQuantizeActsCso
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quantize_acts.hlsl"
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-        COMMENT "Compiling D3D12 shader quantize_acts (cs_6_0)"
-        VERBATIM)
-      list(APPEND ZEN_D3D12_SHADER_HEADERS "${header_quant}")
-
-      # The GEMM uses dot4add_i8packed in its DP4A variant, which needs Shader Model
-      # 6.4; every other shader stays at 6.0. Shader model is the fourth field.
-      # q8_0_gemm_v3 (BLOCK_T=8) is the speculative-verify tile: same K order
-      # as v1 so contents are bit-identical, selected by ZEN_D3D12_GEMM_V3=1.
-      # The *_fuseq shaders are producer-fused quantize variants (DP4A decode
-      # when ZEN_D3D12_DP4A_FUSEQ=1): each also quantises its output into the
-      # qact int8/scale streams (u3/u4), bit-identical to quantize_acts.
-      # q8_0_gemm_i8_split is the split-K build of q8_0_gemm_i8 (it sets I8_KSPLITS and
-      # includes the same source); q8_0_gemm_i8_reduce sums its partial tiles.
-      # q8_0_gemm_i8_pq is the prequantised-activation build (I8_PREQUANT), fed by
-      # q8_0_gemm_i8_prep, which derives the int8 blocks once per pass.
-      foreach(spec "q8_0_gemm|GemmQ8_0|kQ8_0GemmCso|cs_6_0" "q8_0_gemm_i8|GemmQ8_0I8|kQ8_0GemmI8Cso|cs_6_4" "q8_0_gemm_i8_split|GemmQ8_0I8|kQ8_0GemmI8SplitCso|cs_6_4" "q8_0_gemm_i8_reduce|GemmQ8_0I8Reduce|kQ8_0GemmI8ReduceCso|cs_6_4" "q8_0_gemm_i8_pq|GemmQ8_0I8|kQ8_0GemmI8PqCso|cs_6_4" "q8_0_gemm_i8_prep|GemmQ8_0I8Prep|kQ8_0GemmI8PrepCso|cs_6_4" "q8_0_gemm_sh|GemvQ8_0SH|kQ8_0GemmShCso|cs_6_0" "q8_0_gemm_v2|GemmQ8_0V2|kQ8_0GemmV2Cso|cs_6_0" "q8_0_gemm_v3|GemmQ8_0V3|kQ8_0GemmV3Cso|cs_6_0" "q8_0_gemm_t|GemmQ8_0T|kQ8_0GemmTCso|cs_6_0" "q8_0_gemm_rt|GemmQ8_0RT|kQ8_0GemmRtCso|cs_6_0" "q8_0_gemm_fused|GemmQ8_0Fused|kQ8_0GemmFusedCso|cs_6_0" "silu_mul|SiluMul|kSiluMulCso|cs_6_0" "rmsnorm|RmsNorm|kRmsNormCso|cs_6_0" "qk_norm|QkNorm|kQkNormCso|cs_6_0" "addn|Addn|kAddnCso|cs_6_0" "rope|Rope|kRopeCso|cs_6_0" "rope_prefill|RopePrefill|kRopePrefillCso|cs_6_0" "attention|Attention|kAttnCso|cs_6_0" "attention2|Attention2|kAttn2Cso|cs_6_0" "attention3|Attention3|kAttn3Cso|cs_6_0" "flash_attention|FlashAttentionWithCache|kFlashAttnCso|cs_6_0" "flash_attention_tile|FlashAttentionTile|kFlashAttnTileCso|cs_6_0" "flash_attention_keys|FlashAttentionKeys|kFlashAttnKeysCso|cs_6_0" "q8_0_gemm_dp4a|GemmQ8_0Dp4a|kQ8_0GemmDp4aCso|cs_6_4" "q8_0_gemm_q4k|GemmQ4_K|kQ8_0GemmQ4kCso|cs_6_0" "q8_0_gemv_batch|GemvQ8_0B|kQ8_0GemvBatchCso|cs_6_0"
-      "q1_0_gemm|GemmQ1_0|kQ1_0GemmCso|cs_6_0" "q6_k_gemm|GemmQ6_K|kQ6_KGemmCso|cs_6_0" "rmsnorm_fuseq|RmsNormFused|kRmsNormFusedCso|cs_6_0" "silu_fuseq|SiluMulFused|kSiluFusedCso|cs_6_0" "attention_fuseq|AttentionFused|kAttnFusedCso|cs_6_0")
+      foreach(spec ${ZEN_DX_SHADERS})
         string(REPLACE "|" ";" parts "${spec}")
         list(GET parts 0 shader)
         list(GET parts 1 entry)
         list(GET parts 2 symbol)
-        list(GET parts 3 shader_model)
-        set(cso "${ZEN_SHADER_OUT}/${shader}.cso")
-        set(header "${ZEN_SHADER_OUT}/${shader}_cso.h")
+        set(cso "${ZEN_SHADER_OUT}/${symbol}.cso")
+        set(header "${ZEN_SHADER_OUT}/${symbol}_cso.h")
         add_custom_command(
           OUTPUT "${header}"
-          COMMAND "${ZEN_DXC_EXECUTABLE}" -T ${shader_model} -E ${entry} -O3 -Fo "${cso}"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl"
+          COMMAND "${ZEN_DXC_EXECUTABLE}" -T cs_6_0 -E ${entry} -O3 -I "${ZEN_SHADER_INCLUDE}"
+                  -Fo "${cso}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx/${shader}.hlsl"
           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
                   "${cso}" "${header}" ${symbol}
-          # q8_0_gemm_i8.hlsl is included by the split and prequant builds, so a change
-          # to it has to rebuild them or their CSOs silently keep the old kernel.
-          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/flash_attention_common.h"
-                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q8_0_gemm_i8.hlsl"
+          DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx/${shader}.hlsl"
+                  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx/dx_common.hlsl"
                   "${CMAKE_CURRENT_SOURCE_DIR}/scripts/bin2header.py"
-          COMMENT "Compiling D3D12 shader ${shader} (${shader_model})"
+          COMMENT "Compiling D3D12 shader ${shader}:${entry} (cs_6_0)"
           VERBATIM)
         list(APPEND ZEN_D3D12_SHADER_HEADERS "${header}")
       endforeach()
 
-      # Work Graph shaders - DISABLED: requires dxc 1.8.2411+ (Agility 1.722+) with lib_6_8 target
-      # Work Graphs are in Shader Model 6.8; dxc 1.8.2411+ supports -enable-work-graph flag
-      # set(ZEN_D3D12_WORK_GRAPH_SHADER_HEADERS)
-      # foreach(spec "work_graph_nodes|LayerDecodeEntry|kWorkGraphLayerDecodeCso")
-      #   ...
-      # endforeach()
-
       target_sources(zen_core PRIVATE
-        src/backends/d3d12/d3d12_backend.cpp src/backends/d3d12/agility_export.cpp
+        src/backends/d3d12/dx_capabilities.cpp
+        src/backends/d3d12/dx_core.cpp
+        src/backends/d3d12/d3d12_backend.cpp
+        src/backends/d3d12/d3d12_ops.cpp
+        src/backends/d3d12/d3d12_prefill.cpp
+        src/backends/d3d12/agility_export.cpp
         ${ZEN_D3D12_SHADER_HEADERS})
       target_include_directories(zen_core PRIVATE "${ZEN_SHADER_OUT}")
 
-      # Agility runtime DLL staging is separate from zen_core's link libraries so every
-      # D3D12 executable gets the matching runtime beside it.
       add_custom_target(zen_redist_staging ALL
         COMMENT "Staging the Direct3D Agility runtime next to the binaries")
       add_dependencies(zen_core zen_redist_staging)
 
-      # Agility SDK: the newer d3d12.h must win over the Windows SDK's copy, and the
-      # matching D3D12Core.dll has to sit beside the executables. Without both, the
-      # D3D12_OPTIONS16 query below silently answers from the inbox runtime.
+      # Agility SDK: the newer d3d12.h must win over the Windows SDK's copy, and
+      # the matching D3D12Core.dll must sit beside the executables. Without both,
+      # the D3D12_OPTIONS16 query silently answers from the inbox runtime and
+      # GPU upload heaps (ReBAR) are reported as unsupported.
       if(ZEN_D3D12_AGILITY_DIR AND EXISTS "${ZEN_D3D12_AGILITY_DIR}/build/native/include/d3d12.h")
         target_include_directories(zen_core BEFORE PRIVATE
           "${ZEN_D3D12_AGILITY_DIR}/build/native/include")
-        # Stage the full Agility runtime next to the binaries so every executable
-        # loads it instead of falling back to the inbox system D3D12:
-        #   D3D12Core.dll                 - the Agility runtime itself
-        #   d3d12SDKLayers.dll            - Agility debug/validation layer
-        #   D3D12StateObjectCompiler.dll  - state object compiler backing Work Graphs
-        # dxcompiler.dll/dxil.dll (dxc_nuget) - runtime HLSL compiler profile support
         set(ZEN_AGILITY_BIN "${ZEN_D3D12_AGILITY_DIR}/build/native/bin/x64")
-        set(ZEN_DXC_NUGET "${CMAKE_CURRENT_SOURCE_DIR}/../dxc_nuget/build/native/bin/x64")
-        if(NOT EXISTS "${ZEN_DXC_NUGET}/dxcompiler.dll")
-          set(ZEN_DXC_NUGET "")
-        endif()
-        add_custom_command(TARGET zen_redist_staging POST_BUILD
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEN_AGILITY_BIN}/D3D12Core.dll"
-                  "${CMAKE_BINARY_DIR}/D3D12Core.dll"
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEN_AGILITY_BIN}/d3d12SDKLayers.dll"
-                  "${CMAKE_BINARY_DIR}/d3d12SDKLayers.dll"
-          COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                  "${ZEN_AGILITY_BIN}/D3D12StateObjectCompiler.dll"
-                  "${CMAKE_BINARY_DIR}/D3D12StateObjectCompiler.dll"
-          COMMENT "  Agility runtime (D3D12Core, SDKLayers, StateObjectCompiler)")
-        if(ZEN_DXC_NUGET)
-          add_custom_command(TARGET zen_redist_staging POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "${ZEN_DXC_NUGET}/dxcompiler.dll"
-                    "${CMAKE_BINARY_DIR}/dxcompiler.dll"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "${ZEN_DXC_NUGET}/dxil.dll"
-                    "${CMAKE_BINARY_DIR}/dxil.dll"
-            COMMENT "  dxcompiler.dll + dxil.dll (DXC redistributable)")
-        endif()
-        message(STATUS "DirectX Agility SDK enabled from ${ZEN_D3D12_AGILITY_DIR}")
+        foreach(dll D3D12Core.dll d3d12SDKLayers.dll D3D12StateObjectCompiler.dll)
+          if(EXISTS "${ZEN_AGILITY_BIN}/${dll}")
+            add_custom_command(TARGET zen_redist_staging POST_BUILD
+              COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                      "${ZEN_AGILITY_BIN}/${dll}" "${CMAKE_BINARY_DIR}/${dll}"
+              COMMENT "  ${dll} (Agility)")
+          endif()
+        endforeach()
+        message(STATUS "DirectX Agility SDK from ${ZEN_D3D12_AGILITY_DIR}")
       else()
-        message(WARNING "Agility SDK not found: falling back to the inbox D3D12 runtime, "
+        message(WARNING "Agility SDK not found: the inbox D3D12 runtime will be used and "
                         "GPU upload heaps will report unsupported")
       endif()
 
-      # DirectStorage standalone file-to-GPU_UPLOAD measurement. It is deliberately not
-      # connected to model weight loading: its throughput cannot be compared with upload_ms.
+      # DirectStorage: the standalone measurements and the expert/weight streamer.
       set(ZEN_DSTORAGE_INC "${ZEN_DSTORAGE_DIR}/native/include")
       set(ZEN_DSTORAGE_LIB "${ZEN_DSTORAGE_DIR}/native/lib/x64/dstorage.lib")
       set(ZEN_DSTORAGE_BIN "${ZEN_DSTORAGE_DIR}/native/bin/x64")
@@ -207,41 +133,49 @@ if(ZEN_BUILD_D3D12)
         target_include_directories(zen_core PRIVATE "${ZEN_DSTORAGE_INC}")
         target_link_libraries(zen_core PUBLIC "${ZEN_DSTORAGE_LIB}")
         target_compile_definitions(zen_core PUBLIC ZEN_HAS_DSTORAGE=1)
-        # dstorage.dll is the API surface and dstoragecore.dll its implementation: the
-        # loader resolves the second one from beside the first, so a build that ships
-        # only the first fails at DStorageGetFactory rather than at a missing import.
-        foreach(zen_ds_dll dstorage.dll dstoragecore.dll)
-          if(EXISTS "${ZEN_DSTORAGE_BIN}/${zen_ds_dll}")
+        foreach(dll dstorage.dll dstoragecore.dll)
+          if(EXISTS "${ZEN_DSTORAGE_BIN}/${dll}")
             add_custom_command(TARGET zen_redist_staging POST_BUILD
               COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                      "${ZEN_DSTORAGE_BIN}/${zen_ds_dll}"
-                      "${CMAKE_BINARY_DIR}/${zen_ds_dll}"
-              COMMENT "  ${zen_ds_dll} (DirectStorage)")
+                      "${ZEN_DSTORAGE_BIN}/${dll}" "${CMAKE_BINARY_DIR}/${dll}"
+              COMMENT "  ${dll} (DirectStorage)")
           endif()
         endforeach()
         target_sources(zen_core PRIVATE src/backends/d3d12/dstorage_loader.cpp)
-        message(STATUS "DirectStorage standalone measurement enabled from ${ZEN_DSTORAGE_DIR} "
-                       "(opt-in at runtime with ZEN_DSTORAGE=1; not used for weight uploads)")
+        message(STATUS "DirectStorage enabled from ${ZEN_DSTORAGE_DIR}")
       else()
         message(STATUS "DirectStorage package not found at '${ZEN_DSTORAGE_DIR}'; "
-                       "ZEN_HAS_DSTORAGE is off and the standalone measurement is unavailable")
+                       "ZEN_HAS_DSTORAGE is off")
       endif()
 
-      target_compile_definitions(zen_core PUBLIC ZEN_HAS_D3D12=1)
-      # Version: read D3D12Core.dll's file version to explain an Agility SDK mismatch
-      # when the device fails to open (d3d12_backend.cpp report_init_failure).
-      target_link_libraries(zen_core PUBLIC d3d12 dxgi Version)
-      message(STATUS "Direct3D 12.1 backend enabled (dxc: ${ZEN_DXC_EXECUTABLE})")
+      # <windows.h> min/max macros collide with std::min/std::max in the backend.
+      target_compile_definitions(zen_core PUBLIC NOMINMAX ZEN_HAS_D3D12=1)
+      target_link_libraries(zen_core PUBLIC d3d12 dxgi Version setupapi)
+      message(STATUS "Direct3D 12 backend enabled (dxc: ${ZEN_DXC_EXECUTABLE})")
+
+      add_executable(zen_dx_caps tools/dx_caps.cpp)
+      target_link_libraries(zen_dx_caps PRIVATE zen_core)
+
+      add_executable(zen_dx_attn_debug tools/dx_attn_debug.cpp)
+      target_link_libraries(zen_dx_attn_debug PRIVATE zen_core)
 
       add_executable(zen_d3d12_probe tools/d3d12_probe.cpp)
       target_link_libraries(zen_d3d12_probe PRIVATE d3d12 dxgi)
-      # Model-free backend probe: the agility test runs it from a directory without the
-      # staged runtime to prove the failure is diagnosed rather than silent.
+
       add_executable(zen_d3d12_agility_probe tools/d3d12_agility_probe.cpp)
       target_link_libraries(zen_d3d12_agility_probe PRIVATE zen_core)
 
       add_executable(zen_d3d12_parity tools/d3d12_parity.cpp)
       target_link_libraries(zen_d3d12_parity PRIVATE zen_core)
+
+      add_executable(zen_d3d12_state_probe tools/d3d12_state_probe.cpp)
+      target_link_libraries(zen_d3d12_state_probe PRIVATE zen_core)
+
+      add_executable(zen_d3d12_lmhead_after_gemm tools/d3d12_lmhead_after_gemm.cpp)
+      target_link_libraries(zen_d3d12_lmhead_after_gemm PRIVATE zen_core)
+
+      add_executable(zen_d3d12_prefill_repro tools/d3d12_prefill_repro.cpp)
+      target_link_libraries(zen_d3d12_prefill_repro PRIVATE zen_core)
 
       add_executable(zen_d3d12_gemm_parity tools/d3d12_gemm_parity.cpp)
       target_link_libraries(zen_d3d12_gemm_parity PRIVATE zen_core)
@@ -252,158 +186,71 @@ if(ZEN_BUILD_D3D12)
       add_executable(zen_d3d12_kv_lifecycle tools/d3d12_kv_lifecycle.cpp)
       target_link_libraries(zen_d3d12_kv_lifecycle PRIVATE zen_core)
 
-      # Task 2 of docs/d3d12_full_backend_todo.md exported the residual add, so its
-      # harness is built again and now tests the real out = a + b path instead of
-      # standing in rms_norm against a reference it could never match.
       add_executable(zen_d3d12_addn_parity tools/d3d12_addn_parity.cpp)
       target_link_libraries(zen_d3d12_addn_parity PRIVATE zen_core)
 
-      # Prefill elementwise GPU path (RMSNorm rows x hidden, SiLU gate * up) vs the
-      # CPU scalar references. Fractional-lane shapes exercise the group guards.
       add_executable(zen_d3d12_rms_silu_parity tools/d3d12_rms_silu_parity.cpp)
       target_link_libraries(zen_d3d12_rms_silu_parity PRIVATE zen_core)
 
-      # Task 5: the RoPE kernel was written but never wired, so nothing proved it ran
-      # or that it matched the CPU rotation. This harness does both.
       add_executable(zen_d3d12_rope_parity tools/d3d12_rope_parity.cpp)
       target_link_libraries(zen_d3d12_rope_parity PRIVATE zen_core)
 
-      # Tasks 4 and 6: KV cache append + RoPE + GQA attention in one submission. The
-      # harness walks positions in order so the cache write path is covered too.
       add_executable(zen_d3d12_attn_parity tools/d3d12_attn_parity.cpp)
       target_link_libraries(zen_d3d12_attn_parity PRIVATE zen_core)
 
-      # FlashAttention prefill: the whole batch in one dispatch, K/V read from the
-      # device KV cache. Compares every (token, head) row against a CPU reference,
-      # which is what proves the kernel is right and not merely fast.
       add_executable(zen_d3d12_flash_parity tools/d3d12_flash_parity.cpp)
       target_link_libraries(zen_d3d12_flash_parity PRIVATE zen_core)
 
-      # Diagnostic: prints the backend's own counters next to wall-clock time, so
-      # "GPU is slow" can be told apart from "host is feeding it badly".
       add_executable(zen_d3d12_metrics tools/d3d12_metrics.cpp)
       target_link_libraries(zen_d3d12_metrics PRIVATE zen_model_adapters)
 
-      # Isolates the vocabulary projection, the largest single weight read per
-      # decoded token, to show whether it runs on the GPU or the CPU.
       add_executable(zen_d3d12_lmhead_bench tools/d3d12_lmhead_bench.cpp)
       target_link_libraries(zen_d3d12_lmhead_bench PRIVATE zen_core)
 
-      # Reports where two identically seeded generations diverge.
       add_executable(zen_d3d12_determinism tools/d3d12_determinism.cpp)
       target_link_libraries(zen_d3d12_determinism PRIVATE zen_model_adapters)
 
-      # Isolated Q8_0 GEMM throughput at real prefill shapes, reported in TFLOP/s
-      # so kernel changes can be judged without layer orchestration in the way.
       add_executable(zen_d3d12_gemm_bench tools/d3d12_gemm_bench.cpp)
       target_link_libraries(zen_d3d12_gemm_bench PRIVATE zen_core)
 
-      # Batched decode GEMV prototype bench (manual): B independent streams against one
-      # weight read. It checks the batched output against the per-sequence kernel and
-      # refuses to print timings if they disagree.
       add_executable(zen_d3d12_gemv_batch_bench tools/d3d12_gemv_batch_bench.cpp)
       target_link_libraries(zen_d3d12_gemv_batch_bench PRIVATE zen_core)
 
-      # Batched prefill RoPE CPU-vs-GPU crossover bench (manual, not a ctest gate):
-      # measures ms saved vs T for the prefill rope shapes so the T gate
-      # (ZEN_D3D12_ROPE_PREFILL_MIN_T) is evidence-backed, not guessed.
       add_executable(zen_d3d12_rope_prefill_bench tools/d3d12_rope_prefill_bench.cpp)
       target_link_libraries(zen_d3d12_rope_prefill_bench PRIVATE zen_core)
 
-      # Temp diagnostic harness: DP4A decode parity (layer_decode dp4a on/off vs
-      # CPU double reference). Run manually; not a ctest gate.
       add_executable(zen_d3d12_dp4a_parity tools/d3d12_dp4a_parity.cpp)
       target_link_libraries(zen_d3d12_dp4a_parity PRIVATE zen_core)
 
-      # DML FP16 GEMM probe (standalone): does DirectML hit WMMA speeds on
-      # RDNA4 for prefill shapes? Run manually; not a ctest gate.
-      # Note: 8.3 short paths (PROGRA~2) - ninja/cmd mangles the long
-      # "Program Files (x86)" form's parens/quotes in -I flags.
-      add_executable(zen_d3d12_dml_probe tools/d3d12_dml_probe.cpp)
-      target_link_libraries(zen_d3d12_dml_probe PRIVATE d3d12 dxgi DirectML)
-      target_include_directories(zen_d3d12_dml_probe PRIVATE
-        "C:/PROGRA~2/WI3CF2~1/10/Include/10.0.26100.0/um"
-        "C:/PROGRA~2/WI3CF2~1/10/Include/10.0.26100.0/shared")
-
-      # Component-level tracer for the Sherlock workflow: separates prefill from
-      # decode, prints the per-component table and an instrumentation floor.
       add_executable(zen_sherlock tools/zen_sherlock.cpp)
       target_link_libraries(zen_sherlock PRIVATE zen_model_adapters)
+
       if(ZEN_BUILD_TESTS)
-        # Copying the probe where D3D12Core.dll is absent must still produce the
-        # backend's explanation, because an executable that exports D3D12SDKVersion
-        # has no inbox fallback: without it the device simply never opens.
-        # Registered only where cmake_language(EXIT) exists: the script's skip path needs
-        # it to report 77, and on older CMake a skipped run would exit 0 and pass.
         if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
           add_test(NAME zen_agility_missing_runtime
                    COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_d3d12_agility_probe>
                            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/agility_missing_runtime.cmake)
-          # 77 is the driver's "no D3D12.1 adapter" verdict: the positive control cannot
-          # run there, and a GPU-less machine must not report the check as passed.
           set_tests_properties(zen_agility_missing_runtime PROPERTIES
-            LABELS "d3d12;packaging" TIMEOUT 150
-            SKIP_RETURN_CODE 77)
-        else()
-          message(STATUS "zen_agility_missing_runtime needs CMake 3.29+ (cmake_language(EXIT)); "
-                         "not registered on ${CMAKE_VERSION}")
+            LABELS "d3d12;packaging" TIMEOUT 150 SKIP_RETURN_CODE 77)
         endif()
-        # Both harnesses exit 77 when no D3D12.1 device is available, and
-        # SKIP_RETURN_CODE turns that into ctest "Skipped" rather than a green PASS,
-        # so a machine without the hardware cannot report this suite as verified.
-        add_test(NAME zen_d3d12_gemv_parity COMMAND zen_d3d12_parity)
-        set_tests_properties(zen_d3d12_gemv_parity PROPERTIES
-          LABELS "d3d12;quant" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_gemm_parity COMMAND zen_d3d12_gemm_parity)
-        set_tests_properties(zen_d3d12_gemm_parity PROPERTIES
-          LABELS "d3d12;quant" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12;ZEN_D3D12_GEMM_EXPERIMENTAL=1"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_kquant_parity COMMAND zen_d3d12_kquant_parity)
-        set_tests_properties(zen_d3d12_kquant_parity PROPERTIES
-          LABELS "d3d12;quant" TIMEOUT 180
-          ENVIRONMENT "ZEN_BACKEND=d3d12;ZEN_D3D12_KQUANT=1"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_kv_lifecycle COMMAND zen_d3d12_kv_lifecycle)
-        set_tests_properties(zen_d3d12_kv_lifecycle PROPERTIES
-          LABELS "d3d12;kv-cache;lifecycle" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_addn_parity COMMAND zen_d3d12_addn_parity)
-        set_tests_properties(zen_d3d12_addn_parity PROPERTIES
-          LABELS "d3d12;quant" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_rope_parity COMMAND zen_d3d12_rope_parity)
-        set_tests_properties(zen_d3d12_rope_parity PROPERTIES
-          LABELS "d3d12;rope" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_attn_parity COMMAND zen_d3d12_attn_parity)
-        set_tests_properties(zen_d3d12_attn_parity PROPERTIES
-          LABELS "d3d12;attention" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_flash_parity COMMAND zen_d3d12_flash_parity)
-        set_tests_properties(zen_d3d12_flash_parity PROPERTIES
-          LABELS "d3d12;attention" TIMEOUT 180
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
-
-        add_test(NAME zen_d3d12_rms_silu_parity COMMAND zen_d3d12_rms_silu_parity)
-        set_tests_properties(zen_d3d12_rms_silu_parity PROPERTIES
-          LABELS "d3d12;elementwise" TIMEOUT 120
-          ENVIRONMENT "ZEN_BACKEND=d3d12"
-          SKIP_RETURN_CODE 77)
+        foreach(spec
+            "zen_d3d12_gemv_parity|zen_d3d12_parity|d3d12;quant"
+            "zen_d3d12_gemm_parity|zen_d3d12_gemm_parity|d3d12;quant"
+            "zen_d3d12_kquant_parity|zen_d3d12_kquant_parity|d3d12;quant"
+            "zen_d3d12_kv_lifecycle|zen_d3d12_kv_lifecycle|d3d12;kv-cache"
+            "zen_d3d12_addn_parity|zen_d3d12_addn_parity|d3d12;quant"
+            "zen_d3d12_rope_parity|zen_d3d12_rope_parity|d3d12;rope"
+            "zen_d3d12_attn_parity|zen_d3d12_attn_parity|d3d12;attention"
+            "zen_d3d12_flash_parity|zen_d3d12_flash_parity|d3d12;attention"
+            "zen_d3d12_rms_silu_parity|zen_d3d12_rms_silu_parity|d3d12;elementwise")
+          string(REPLACE "|" ";" parts "${spec}")
+          list(GET parts 0 name)
+          list(GET parts 1 target)
+          list(GET parts 2 labels)
+          add_test(NAME ${name} COMMAND ${target})
+          set_tests_properties(${name} PROPERTIES LABELS "${labels}" TIMEOUT 180
+            ENVIRONMENT "ZEN_BACKEND=d3d12" SKIP_RETURN_CODE 77)
+        endforeach()
       endif()
     endif()
   endif()
@@ -611,6 +458,11 @@ if(ZEN_BUILD_TESTS)
     # Preserve a failing test rather than silently dropping runtime coverage.
     set(ZEN_QWEN2_SYNTHETIC "${CMAKE_CURRENT_SOURCE_DIR}/models/synthetic/qwen2-dense-tiny.gguf")
   endif()
+  add_executable(zen_expert_cache_tests tests/expert_cache_tests.cpp)
+  target_link_libraries(zen_expert_cache_tests PRIVATE zen_core)
+  add_test(NAME zen_expert_cache_tests COMMAND zen_expert_cache_tests)
+  set_tests_properties(zen_expert_cache_tests PROPERTIES LABELS "expert-cache" TIMEOUT 120)
+
   add_executable(zen_core_tests tests/core_tests.cpp)
   target_link_libraries(zen_core_tests PRIVATE zen_model_adapters)
   add_test(NAME zen_core_tests COMMAND zen_core_tests)

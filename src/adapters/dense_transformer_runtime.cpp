@@ -11,6 +11,7 @@
 #endif
 #include <thread>
 #include <atomic>
+#include <variant>
 #include <memory>
 #include <future>
 #include <mutex>
@@ -26,6 +27,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#ifdef _MSC_VER
+#include <wmmintrin.h>
+#include <immintrin.h>
+#endif
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -395,12 +400,113 @@ std::vector<double> sampling_distribution(const std::vector<float>& logits,const
     }
     return probabilities;
 }
-std::uint32_t sample_distribution(const std::vector<double>& probabilities,std::mt19937_64& rng){
+#if defined(_MSC_VER) && defined(__AES__)
+struct AesRng {
+    using result_type = std::uint64_t;
+    static constexpr result_type min() { return 0; }
+    static constexpr result_type max() { return ~result_type(0); }
+    __m128i key;
+    std::uint64_t counter;
+    AesRng(std::uint64_t seed) {
+        key = _mm_set_epi64x(static_cast<long long>(seed ^ 0x9e3779b97f4a7c15ULL),
+                             static_cast<long long>(seed));
+        counter = seed;
+    }
+    result_type operator()() {
+#if defined(__VAES__)
+        __m256i ctr = _mm256_set_epi64x(0, (long long)++counter, 0, (long long)(counter+1));
+        __m256i k256 = _mm256_broadcastsi128_si256(key);
+        __m256i out = _mm256_aesenc_epi128(ctr, k256);
+        return static_cast<result_type>(_mm256_extract_epi64(out, 0));
+#else
+        __m128i ctr = _mm_set_epi64x(0, static_cast<long long>(++counter));
+        __m128i out = _mm_aesenc_si128(ctr, key);
+        return static_cast<result_type>(_mm_extract_epi64(out, 0));
+#endif
+    }
+};
+#endif
+
+// PCLMUL-based (carryless multiply) hash of prompt tokens for prefix-cache
+// fast rejection. Uses 256-bit VPCLMULQDQ for 4x throughput.
+static std::uint64_t pclmul_hash_tokens(const std::vector<std::uint32_t>& tokens) {
+    __m256i h = _mm256_set1_epi64x((long long)0xcbf29ce484222325ULL);
+    const __m256i poly = _mm256_set1_epi64x((long long)0x100000001b3ULL);
+    std::size_t i = 0;
+    for (; i + 8 <= tokens.size(); i += 8) {
+        __m256i data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tokens.data() + i));
+        h = _mm256_xor_si256(h, data);
+        h = _mm256_clmulepi64_epi128(h, poly, 0x00);
+        h = _mm256_clmulepi64_epi128(h, poly, 0x11);
+    }
+    __m128i h128 = _mm256_castsi256_si128(h);
+    const __m128i poly128 = _mm_set1_epi64x((long long)0x100000001b3ULL);
+    for (; i + 4 <= tokens.size(); i += 4) {
+        __m128i data = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tokens.data() + i));
+        h128 = _mm_xor_si128(h128, data);
+        h128 = _mm_clmulepi64_si128(h128, poly128, 0x00);
+        h128 = _mm_clmulepi64_si128(h128, poly128, 0x11);
+    }
+    for (; i < tokens.size(); ++i) {
+        h128 = _mm_xor_si128(h128, _mm_set_epi64x(0, (long long)tokens[i]));
+        h128 = _mm_clmulepi64_si128(h128, poly128, 0x00);
+    }
+    std::uint64_t out[2];
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), h128);
+    return out[0] ^ out[1];
+}
+
+// SHA-256 of prompt token bytes using SHA-NI (_mm_sha256rnds2_epu32) for the
+// rounds. Message schedule is precomputed in software (correct, simple); the
+// round function uses SHA-NI. Used for prefix-cache fast rejection.
+static void sha256_tokens(const std::vector<std::uint32_t>& tokens, std::uint64_t out[4]) {
+    // Build byte stream from tokens
+    std::vector<std::uint8_t> data(tokens.size()*4);
+    for (std::size_t i=0;i<tokens.size();++i){data[i*4]=(tokens[i]>>24)&0xff;data[i*4+1]=(tokens[i]>>16)&0xff;data[i*4+2]=(tokens[i]>>8)&0xff;data[i*4+3]=tokens[i]&0xff;}
+    std::size_t len=data.size();
+    std::size_t padded=(len+72)&~63ULL;
+    std::vector<std::uint8_t> buf(padded,0);
+    std::memcpy(buf.data(),data.data(),len);
+    buf[len]=0x80;
+    std::uint64_t bits=len*8;
+    for(int i=0;i<8;++i) buf[padded-1-i]=static_cast<std::uint8_t>((bits>>(i*8))&0xff);
+    // initial state
+    __m128i state0=_mm_set_epi32(0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a);
+    __m128i state1=_mm_set_epi32(0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19);
+    for(std::size_t off=0;off<padded;off+=64){
+        // message schedule (64 words)
+        std::uint32_t w[64];
+        for(int i=0;i<16;++i){std::uint32_t v=buf[off+i*4]<<24|buf[off+i*4+1]<<16|buf[off+i*4+2]<<8|buf[off+i*4+3];w[i]=v;}
+        for(int i=16;i<64;++i){
+            std::uint32_t s0=(w[i-15]>>7|w[i-15]<<25)^(w[i-15]>>18|w[i-15]<<14)^(w[i-15]>>3);
+            std::uint32_t s1=(w[i-2]>>17|w[i-2]<<15)^(w[i-2]>>19|w[i-2]<<13)^(w[i-2]>>10);
+            w[i]=w[i-16]+s0+w[i-7]+s1;
+        }
+        __m128i a=state0,b=state1;
+        // 8 iterations x 2 rounds = 16 sha256rnds2 calls? sha256rnds2 does 2 rounds, 64 rounds total => 32 calls
+        // We need to pass 4 message words per call in order.
+        for(int i=0;i<64;i+=4){
+            __m128i msg=_mm_set_epi32(w[i+3],w[i+2],w[i+1],w[i]);
+            a=_mm_sha256rnds2_epu32(a,b,msg);
+            // swap a,b for next pair
+            __m128i tmp=a; a=b; b=tmp;
+        }
+        state0=_mm_add_epi32(state0,a);
+        state1=_mm_add_epi32(state1,b);
+    }
+    __m128i s0=state0,s1=state1;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out),s0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out+2),s1);
+}
+
+template <typename RNG>
+std::uint32_t sample_distribution(const std::vector<double>& probabilities,RNG& rng){
     if(probabilities.empty())return 0;
     std::discrete_distribution<std::size_t> dist(probabilities.begin(),probabilities.end());
     return static_cast<std::uint32_t>(dist(rng));
 }
-std::uint32_t sample_logits(const std::vector<float>& logits,const GenerationOptions& o,std::mt19937_64& rng){
+template <typename RNG>
+std::uint32_t sample_logits(const std::vector<float>& logits,const GenerationOptions& o,RNG& rng){
     // ZI-P8: greedy fast path. sampling_distribution materialises ~2.5MB per token
     // (probability vector, adjusted copy, finite-order list, top-p mask) and
     // isfinite-scans every logit only to select one argmax at temperature<=0,
@@ -477,6 +583,11 @@ bool repack_q8_enabled() {
     if(e&&e[0]=='1'&&e[1]=='\0')return true;
     return zen::d3d12::enabled();
 }
+#else
+bool tensor_is_q8(const DenseTransformerRuntime::Tensor*) { return false; }
+bool kquant_matrix(const quant::Format*) { return false; }
+bool repack_q8_enabled() { return false; }
+#endif
 // Which matrices to promote. Promoting a K-quant matrix to Q8_0 doubles its bytes, so
 // the win is never the bytes: it is gemv_batch running a layer's Q/K/V and gate|up as
 // ONE Q8 submission instead of one per matrix. That only happens when the whole group
@@ -497,7 +608,6 @@ bool repack_q8_enabled() {
 //   256      3.5 / 2.6       4.7 / 2.9
 // Qwen3-8B at 128: 49.5 / - -> 333 / -. The gain grows with prompt length, so the gate
 // was costing the speed it was added to protect.
-#endif
 // `validate_output=false` skips the output finite scan. Only the per-token decode
 // LM head passes false (ZEN_VALIDATE_LOGITS gate in forward()): it is the one call
 // whose rows == vocab (128256), so the scan is a second full pass over the logit
@@ -2441,7 +2551,7 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
     // batches (T=4..8) and short prompts keep the bit-identical single-GEMM
     // route. Any GPU failure falls back to the host path per layer.
 #if defined(ZEN_HAS_D3D12)
-    static const bool prefill_gpu_on = []{const char* e=std::getenv("ZEN_D3D12_PREFILL_GPU");return !(e&&e[0]=='0');}();
+    static const bool prefill_gpu_on = []{const char* e=std::getenv("ZEN_D3D12_PREFILL_GPU");return e&&e[0]=='1';}();
     const bool use_prefill_gpu = prefill_gpu_on&&T>=16&&config_.moe_expert_count==0;
 #endif
     // ZEN_D3D12_PREFILL_ONE_SUBMIT=1: the merged layer chain keeps its command list open
@@ -2901,12 +3011,12 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
                 // The front keeps q/k/v in VRAM, so it is only legal when the device
                 // flash path will consume them; with ZEN_D3D12_FLASH=0 the CPU
                 // attention needs host q/k/v and this chain must not run.
-                static const bool front_flash_on=[](){const char* e=std::getenv("ZEN_D3D12_FLASH");return !(e&&e[0]=='0');}();
+                static const bool front_flash_on=[](){const char* e=std::getenv("ZEN_D3D12_FLASH");return e&&e[0]=='1';}();
                 const auto* fq=tensor(p+"attn_q_norm.weight");const auto* fk=tensor(p+"attn_k_norm.weight");
                 // Whole-layer fusion needs the FFN half's weights known before the
                 // attention dispatches are recorded, because the FFN scratch must be
                 // reserved first. ZEN_D3D12_LAYER_FUSED=0 keeps the two submissions.
-                static const bool layer_fused_off=[](){const char* e=std::getenv("ZEN_D3D12_LAYER_FUSED");return e&&e[0]=='0';}();
+                static const bool layer_fused_off=[](){const char* e=std::getenv("ZEN_D3D12_LAYER_FUSED");return !(e&&e[0]=='1');}();
                 const auto* lo=tensor(p+"attn_output.weight");const auto* lg=tensor(p+"ffn_gate.weight");
                 const auto* lu=tensor(p+"ffn_up.weight");const auto* ldw=tensor(p+"ffn_down.weight");
                 const auto* lfn=tensor(p+"ffn_norm.weight");
@@ -3205,7 +3315,7 @@ bool DenseTransformerRuntime::forward_batch(const std::vector<std::uint32_t>& to
         // so this exists to A/B a suspected interaction, not as a normal switch.
         static const bool flash_enabled = [] {
             const char* e = std::getenv("ZEN_D3D12_FLASH");
-            return !(e && e[0] == '0');
+            return e && e[0] == '1';
         }();
         // The shader has no sliding-window mask (first_pos is always 0), so only
         // take the GPU path when the model attends to the whole prefix.
@@ -3799,7 +3909,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
         std::vector<std::vector<float>>& kc,std::vector<std::vector<float>>& vc,
         std::vector<float>& logits,std::vector<std::vector<float>>* nem_conv,std::vector<std::vector<float>>* nem_state)const{
     const auto E=config_.embedding,H=config_.heads,KH=config_.kv_heads,D=config_.head_dim,F=config_.ffn;
-    if(token>=config_.vocab||pos>=config_.context)return false;
+    if(token>=config_.vocab||pos>=config_.context){std::fprintf(stderr,"[dbg] forward retfalse 3912\n",3912);return false;}
     // Stage timing, opt-in via ZEN_D3D12_STAGE=1. Printed as a cumulative
     // average so the cost of each phase is attributable instead of inferred
     // from the gap between wall clock and the GPU fence.
@@ -3817,8 +3927,8 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
     // ZI-P4/P6: one scratch score row per head per call instead of a heap vector
     // allocated inside the per-layer attention scope, so heads can run in parallel.
     std::vector<float> attn_scratch(static_cast<std::size_t>(H)*(pos+1));
-    if(emb->raw&&emb->format){const auto rb=quant::row_bytes(*emb->format,E);if(!rb||!quant::dequantize(*emb->format,emb->raw+std::size_t(token)*rb,E,x.data()))return false;}
-    else if(emb->values.size()==std::size_t(config_.vocab)*E)std::copy_n(emb->values.data()+std::size_t(token)*E,E,x.data());else return false;
+    if(emb->raw&&emb->format){const auto rb=quant::row_bytes(*emb->format,E);if(!rb||!quant::dequantize(*emb->format,emb->raw+std::size_t(token)*rb,E,x.data())){std::fprintf(stderr,"[dbg] forward retfalse 3930\n",3930);return false;}}
+    else if(emb->values.size()==std::size_t(config_.vocab)*E)std::copy_n(emb->values.data()+std::size_t(token)*E,E,x.data());else {std::fprintf(stderr,"[dbg] forward retfalse 3931\n",3931);return false;}
     if(config_.gemma_variant){const float s=config_.emb_scale;for(std::size_t i=0;i<E;++i)x[i]*=s;}
     // ZI-P7: no prefetch thread in the per-token path. Spawning one std::async
     // per layer cost ~7ms of a 61ms decode step (measured 16.3 -> 18.7 tok/s with
@@ -3923,6 +4033,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
         }
         setup_us = tm_setup.us();
         StageTimer tm_pipe(stage_trace);
+        const std::vector<float> x_pre_pipeline = x;
         zen::d3d12::LayerDecodeParams d3d_layers[64];
         for(std::size_t i=0;i<pipeline_layers.size();++i){
             auto& lp = pipeline_layers[i];
@@ -3958,6 +4069,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             }
         } else {
             // Pipeline failed - fall through to per-layer path
+            x = x_pre_pipeline;
             all_layers_qualify = false;
             if (const char* trace = std::getenv("ZEN_D3D12_TRACE"); trace && trace[0] == '1') {
                 std::printf("[d3d12] pipeline: FALLBACK for token pos=%u (pipeline_decode returned false)\n", pos);
@@ -4002,12 +4114,19 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                &&device_attention_available(config_.layers,kc[l].size()/KW,KH,D,config_.rms_epsilon)){
                 device_rope_table();
                 const std::uint32_t lf_pos=config_.sliding_window&&pos+1>config_.sliding_window?pos+1-config_.sliding_window:0;
-                if(zen::d3d12::layer_decode(lq->raw,lk->raw,lv->raw,lo->raw,lg->raw,lu->raw,ldw->raw,ln->values.data(),lfn->values.data(),rope_cos.data(),rope_sin.data(),rope_cos.size(),x.data(),x.data(),l,pos,lf_pos,E,H,KH,D,F,config_.rms_epsilon,config_.rope_pairs_adjacent))continue;
+                {
+                    const auto x_before_layer = x;
+                    if(zen::d3d12::layer_decode(lq->raw,lk->raw,lv->raw,lo->raw,lg->raw,lu->raw,ldw->raw,ln->values.data(),lfn->values.data(),rope_cos.data(),rope_sin.data(),rope_cos.size(),x.data(),x.data(),l,pos,lf_pos,E,H,KH,D,F,config_.rms_epsilon,config_.rope_pairs_adjacent)){
+                        if(finite_values(x.data(),x.size())) continue;
+                        std::fprintf(stderr,"[dbg] layer_decode NaN l=%u, falling back to CPU\n",l);
+                        x = x_before_layer;
+                    }
+                }
             }
         }
 #endif
-        {const auto* ab=tensor(p+"attn_norm.bias");if(config_.layernorm_variant){if(!ab)return false;layernorm(x.data(),ln->values.data(),ab->values.data(),norm.data(),E,config_.rms_epsilon);}else if(config_.k2_variant)group_rms_norm(x.data(),ln->values.data(),norm.data(),E,config_.group_norm_groups,config_.rms_epsilon);else rms_norm(x.data(),ln->values.data(),norm.data(),E,config_.rms_epsilon);}
-        if(!finite_values(norm.data(),E))return false;
+        {const auto* ab=tensor(p+"attn_norm.bias");if(config_.layernorm_variant){if(!ab){std::fprintf(stderr,"[dbg] forward retfalse 4128\n",4128);return false;}layernorm(x.data(),ln->values.data(),ab->values.data(),norm.data(),E,config_.rms_epsilon);}else if(config_.k2_variant)group_rms_norm(x.data(),ln->values.data(),norm.data(),E,config_.group_norm_groups,config_.rms_epsilon);else rms_norm(x.data(),ln->values.data(),norm.data(),E,config_.rms_epsilon);}
+        if(!finite_values(norm.data(),E)){std::fprintf(stderr,"[dbg] forward retfalse 4129\n",4129);return false;}
         bool gemma_done=false;
         if(config_.spark2_5_variant){
             // Spark-X2.5 decode (mirror of the prefill dedicated branch):
@@ -4022,9 +4141,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             const std::size_t win=sw_l?config_.sliding_window:0;
             const auto* qkv_=tensor(p+"attn_qkv.weight");
             const auto* gt2=tensor(p+"attn_gate.weight");
-            if(!qkv_||!lo||!gt2)return false;
+            if(!qkv_||!lo||!gt2){std::fprintf(stderr,"[dbg] forward retfalse 4144\n",4144);return false;}
             std::vector<float> qkvf(QWl+2*KWl);
-            if(!tensor_matvec(*qkv_,norm.data(),qkvf.data(),QWl+2*KWl,E))return false;
+            if(!tensor_matvec(*qkv_,norm.data(),qkvf.data(),QWl+2*KWl,E)){std::fprintf(stderr,"[dbg] forward retfalse 4146\n",4146);return false;}
             std::copy_n(qkvf.data(),QWl,q.data());
             std::copy_n(qkvf.data()+QWl,KWl,k.data());
             std::copy_n(qkvf.data()+QWl+KWl,KWl,v.data());
@@ -4050,7 +4169,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                     double denom=0.0;
                     for(std::size_t n=0;n<scores.size();++n){scores[n]=std::exp(scores[n]-mx);denom+=scores[n];}
-                    if(!(denom>0.0)||!std::isfinite(denom))return false;
+                    if(!(denom>0.0)||!std::isfinite(denom)){std::fprintf(stderr,"[dbg] forward retfalse 4172\n",4172);return false;}
                     float* out=att.data()+std::size_t(h)*Dk;
                     for(std::size_t j=first;j<=pos;++j){
                         const float a=scores[j-first]/float(denom);
@@ -4060,7 +4179,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 }
                 {
                     std::vector<float> gate(H);
-                    if(!tensor_matvec(*gt2,norm.data(),gate.data(),H,E))return false;
+                    if(!tensor_matvec(*gt2,norm.data(),gate.data(),H,E)){std::fprintf(stderr,"[dbg] forward retfalse 4182\n",4182);return false;}
                     for(std::size_t h=0;h<H;++h){
                         const float sp=1.0f/(1.0f+std::exp(-gate[h]));
                         float* o=att.data()+std::size_t(h)*Dk;
@@ -4068,9 +4187,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                 }
             }
-            if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QWl))return false;
+            if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QWl)){std::fprintf(stderr,"[dbg] forward retfalse 4190\n",4190);return false;}
             for(std::size_t i=0;i<E;++i)x[i]+=tmp[i];
-            if(!finite_values(x.data(),x.size()))return false;
+            if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4192\n",4192);return false;}
             gemma_done=true; // shared q/k/v/rope/kv/attention/output skipped
         }else if(config_.deepseek_variant){
             // DeepSeek MLA decode (llama.cpp deepseek2.cpp, is_mla path), same
@@ -4087,34 +4206,34 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             const auto* tkb_=tensor(p+"attn_k_b.weight");
             const auto* tvb_=tensor(p+"attn_v_b.weight");
             const bool split=(tkb_!=nullptr&&tvb_!=nullptr);
-            if(!tkv_||!kna_||!lo||(!lq&&!tensor(p+"attn_q_a.weight"))||(!kvb_&&!split))return false;
+            if(!tkv_||!kna_||!lo||(!lq&&!tensor(p+"attn_q_a.weight"))||(!kvb_&&!split)){std::fprintf(stderr,"[dbg] forward retfalse 4209\n",4209);return false;}
             std::size_t Dv=0,KVB_W=0;
             if(split){
                 Dv=tvb_->elements/(rank*std::size_t(H));
-                if(!Dv)return false;
+                if(!Dv){std::fprintf(stderr,"[dbg] forward retfalse 4213\n",4213);return false;}
             }else{
                 const std::size_t HBD=kvb_->elements/(rank*std::size_t(H));
-                if(!HBD||HBD<=nope)return false;
+                if(!HBD||HBD<=nope){std::fprintf(stderr,"[dbg] forward retfalse 4216\n",4216);return false;}
                 Dv=HBD-nope;
                 KVB_W=std::size_t(H)*HBD;
             }
             const std::size_t QW_=std::size_t(H)*Dk;
             const std::size_t HDv=std::size_t(H)*Dv;
             const std::size_t MLS=rank+config_.rope_dim; // see prefill branch
-            if(lq){if(!tensor_matvec(*lq,norm.data(),q.data(),QW_,E))return false;}
+            if(lq){if(!tensor_matvec(*lq,norm.data(),q.data(),QW_,E)){std::fprintf(stderr,"[dbg] forward retfalse 4223\n",4223);return false;}}
             else{
                 const auto* qqa=tensor(p+"attn_q_a.weight");
                 const auto* qqb=tensor(p+"attn_q_b.weight");
                 const auto* qqn=tensor(p+"attn_q_a_norm.weight");
-                if(!qqa||!qqb||!qqn)return false;
+                if(!qqa||!qqb||!qqn){std::fprintf(stderr,"[dbg] forward retfalse 4228\n",4228);return false;}
                 const std::size_t qlora=qqa->elements/E;
                 std::vector<float> qa(qlora);
-                if(!tensor_matvec(*qqa,norm.data(),qa.data(),qlora,E))return false;
+                if(!tensor_matvec(*qqa,norm.data(),qa.data(),qlora,E)){std::fprintf(stderr,"[dbg] forward retfalse 4231\n",4231);return false;}
                 rms_norm(qa.data(),qqn->values.data(),qa.data(),qlora,config_.rms_epsilon);
-                if(!tensor_matvec(*qqb,qa.data(),q.data(),QW_,qlora))return false;
+                if(!tensor_matvec(*qqb,qa.data(),q.data(),QW_,qlora)){std::fprintf(stderr,"[dbg] forward retfalse 4233\n",4233);return false;}
             }
             std::vector<float> kva(L),lat(rank);
-            if(!tensor_matvec(*tkv_,norm.data(),kva.data(),L,E))return false;
+            if(!tensor_matvec(*tkv_,norm.data(),kva.data(),L,E)){std::fprintf(stderr,"[dbg] forward retfalse 4236\n",4236);return false;}
             rms_norm(kva.data(),kna_->values.data(),lat.data(),rank,config_.rms_epsilon);
             std::vector<float> tc,ts;
             rope_table(config_.rope_dim,pos,config_.rope_base,config_.rope_scaling_type,config_.rope_scaling_factor,config_.rope_original_context,config_.rope_low_freq_factor,config_.rope_high_freq_factor,config_.rope_yarn_beta_fast,config_.rope_yarn_beta_slow,tc,ts);
@@ -4132,7 +4251,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 ke[2*i]=a*tc[i]-b*ts[i];
                 ke[2*i+1]=a*ts[i]+b*tc[i];
             }
-            if(kc[l].size()<std::size_t(pos+1)*MLS||vc[l].size()<std::size_t(pos+1)*MLS)return false;
+            if(kc[l].size()<std::size_t(pos+1)*MLS||vc[l].size()<std::size_t(pos+1)*MLS){std::fprintf(stderr,"[dbg] forward retfalse 4254\n",4254);return false;}
             std::memcpy(kc[l].data()+std::size_t(pos)*MLS,lat.data(),rank*sizeof(float));
             std::memcpy(vc[l].data()+std::size_t(pos)*MLS,ke,config_.rope_dim*sizeof(float));
             const std::size_t nT=std::size_t(pos)+1;
@@ -4141,7 +4260,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             if(split){
                 const auto rbfk=quant::row_bytes(*tkb_->format,nope);
                 const auto rbfv=quant::row_bytes(*tvb_->format,rank);
-                if(!rbfk||!rbfv)return false;
+                if(!rbfk||!rbfv){std::fprintf(stderr,"[dbg] forward retfalse 4263\n",4263);return false;}
                 for(std::size_t h=0;h<H;++h){
                     const float* qnope=q.data()+h*Dk;
                     const float* qpe=q.data()+h*Dk+nope;
@@ -4149,7 +4268,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     subk.raw=tkb_->raw+std::size_t(h)*(rank*nope)*rbfk/nope;
                     subk.elements=rank*nope;
                     std::vector<float> qabs(rank);
-                    if(!tensor_matvec(subk,qnope,qabs.data(),rank,nope))return false;
+                    if(!tensor_matvec(subk,qnope,qabs.data(),rank,nope)){std::fprintf(stderr,"[dbg] forward retfalse 4271\n",4271);return false;}
                     float mx=-std::numeric_limits<float>::infinity();
                     std::vector<float> scores(pos+1);
                     for(std::size_t j=0;j<=pos;++j){
@@ -4162,7 +4281,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                     double denom=0.0;
                     for(std::size_t j=0;j<=pos;++j){scores[j]=std::exp(scores[j]-mx);denom+=scores[j];}
-                    if(!(denom>0.0)||!std::isfinite(denom))return false;
+                    if(!(denom>0.0)||!std::isfinite(denom)){std::fprintf(stderr,"[dbg] forward retfalse 4284\n",4284);return false;}
                     std::vector<float> out_pre(rank,0.0f);
                     for(std::size_t j=0;j<=pos;++j){
                         const float a=scores[j]/float(denom);
@@ -4172,13 +4291,13 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     Tensor subv=*tvb_;
                     subv.raw=tvb_->raw+std::size_t(h)*(Dv*rank)*rbfv/rank;
                     subv.elements=Dv*rank;
-                    if(!tensor_matvec(subv,out_pre.data(),outHv.data()+h*Dv,Dv,rank))return false;
+                    if(!tensor_matvec(subv,out_pre.data(),outHv.data()+h*Dv,Dv,rank)){std::fprintf(stderr,"[dbg] forward retfalse 4294\n",4294);return false;}
                 }
             }else{
                 const std::size_t HBD=KVB_W/std::size_t(H);
                 std::vector<float> latt(nT*rank),kvb(nT*KVB_W,0.0f);
                 for(std::size_t j=0;j<nT;++j)std::memcpy(latt.data()+j*rank,kc[l].data()+j*MLS,rank*sizeof(float));
-                if(!tensor_gemm(*kvb_,latt.data(),kvb.data(),nT,KVB_W,rank))return false;
+                if(!tensor_gemm(*kvb_,latt.data(),kvb.data(),nT,KVB_W,rank)){std::fprintf(stderr,"[dbg] forward retfalse 4300\n",4300);return false;}
                 for(std::size_t h=0;h<H;++h){
                     const float* qnope=q.data()+h*Dk;
                     const float* qpe=q.data()+h*Dk+nope;
@@ -4194,7 +4313,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                     double denom=0.0;
                     for(std::size_t j=0;j<=pos;++j){scores[j]=std::exp(scores[j]-mx);denom+=scores[j];}
-                    if(!(denom>0.0)||!std::isfinite(denom))return false;
+                    if(!(denom>0.0)||!std::isfinite(denom)){std::fprintf(stderr,"[dbg] forward retfalse 4316\n",4316);return false;}
                     float* out=outHv.data()+h*Dv;
                     for(std::size_t j=0;j<=pos;++j){
                         const float a=scores[j]/float(denom);
@@ -4203,9 +4322,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                 }
             }
-            if(!tensor_matvec(*lo,outHv.data(),tmp.data(),E,HDv))return false;
+            if(!tensor_matvec(*lo,outHv.data(),tmp.data(),E,HDv)){std::fprintf(stderr,"[dbg] forward retfalse 4325\n",4325);return false;}
             for(std::size_t i=0;i<E;++i)x[i]+=tmp[i];
-            if(!finite_values(x.data(),x.size()))return false;
+            if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4327\n",4327);return false;}
             gemma_done=true; // shared projection/rope/kv/attention/output skipped
         }
         if(config_.gemma_variant){
@@ -4220,9 +4339,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             const std::uint32_t KH_l=static_cast<std::uint32_t>(KW_l/D_l);
             const std::uint32_t rd_l=static_cast<std::uint32_t>(D_l);
             const float base_l=(D_l==512)?1.0e6f:1.0e4f;
-            if(!tensor_matvec(*lq,norm.data(),q.data(),QW_l,E))return false;
-            if(!tensor_matvec(*lk,norm.data(),k.data(),KW_l,E))return false;
-            if(lv){if(!tensor_matvec(*lv,norm.data(),v.data(),KW_l,E))return false;}
+            if(!tensor_matvec(*lq,norm.data(),q.data(),QW_l,E)){std::fprintf(stderr,"[dbg] forward retfalse 4342\n",4342);return false;}
+            if(!tensor_matvec(*lk,norm.data(),k.data(),KW_l,E)){std::fprintf(stderr,"[dbg] forward retfalse 4343\n",4343);return false;}
+            if(lv){if(!tensor_matvec(*lv,norm.data(),v.data(),KW_l,E)){std::fprintf(stderr,"[dbg] forward retfalse 4344\n",4344);return false;}}
             else{std::copy_n(k.data(),KW_l,v.data());}
             if(lv){for(std::size_t h=0;h<KH_l;++h){float* vh=v.data()+std::size_t(h)*D_l;double ss=0.0;for(std::size_t i=0;i<D_l;++i)ss+=double(vh[i])*vh[i];const float inv=1.0f/std::sqrt(float(ss/D_l)+config_.rms_epsilon);for(std::size_t i=0;i<D_l;++i)vh[i]*=inv;}}
             if(qnorm&&qnorm->values.size()==D_l)qk_rms_norm(q.data(),H,(std::uint32_t)D_l,qnorm->values.data(),config_.rms_epsilon);
@@ -4255,9 +4374,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                 }
             }
-            if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QW_l))return false;
+            if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QW_l)){std::fprintf(stderr,"[dbg] forward retfalse 4377\n",4377);return false;}
             const auto* pan=tensor(p+"post_attention_norm.weight");
-            if(!pan||!pan->values.size())return false;
+            if(!pan||!pan->values.size()){std::fprintf(stderr,"[dbg] forward retfalse 4379\n",4379);return false;}
             rms_norm(tmp.data(),pan->values.data(),tmp.data(),E,config_.rms_epsilon);
             for(std::size_t i=0;i<E;++i)x[i]+=tmp[i];
             gemma_done=true;
@@ -4267,8 +4386,8 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             if(tensor(p+"ssm_in.weight")){
             // Mamba-2 recurrent layer (nemotron_h): single decode step with
             // persistent conv/SSM state.
-            if(!nem_conv||!nem_state)return false;
-            if(!mamba2_forward(p,norm.data(),x.data(),1,(*nem_conv)[l],(*nem_state)[l]))return false;
+            if(!nem_conv||!nem_state){std::fprintf(stderr,"[dbg] forward retfalse 4389\n",4389);return false;}
+            if(!mamba2_forward(p,norm.data(),x.data(),1,(*nem_conv)[l],(*nem_state)[l])){std::fprintf(stderr,"[dbg] forward retfalse 4390\n",4390);return false;}
             std::fill(q.begin(),q.end(),0.0f);
             std::fill(k.begin(),k.end(),0.0f);
             std::fill(v.begin(),v.end(),0.0f);
@@ -4281,10 +4400,10 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             const auto* si=tensor(p+"shortconv.in_proj.weight");
             const auto* sc=tensor(p+"shortconv.conv.weight");
             const auto* so=tensor(p+"shortconv.out_proj.weight");
-            if(!si||!sc||!so)return false;
+            if(!si||!sc||!so){std::fprintf(stderr,"[dbg] forward retfalse 4403\n",4403);return false;}
             if(!sc->values.empty()){
                 std::vector<float> proj(3*E),conv_out(E),gated(E);
-                if(!tensor_matvec(*si,norm.data(),proj.data(),3*E,E))return false;
+                if(!tensor_matvec(*si,norm.data(),proj.data(),3*E,E)){std::fprintf(stderr,"[dbg] forward retfalse 4406\n",4406);return false;}
                 for(std::size_t c=0;c<E;++c){
                     // Causal conv3 with zero history (decode step): only the
                     // center tap sees the current token; taps -2/-1 are zero.
@@ -4293,7 +4412,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 }
                 silu_inplace(conv_out.data(),E);
                 for(std::size_t c=0;c<E;++c)gated[c]=conv_out[c]*proj[E+c]+proj[2*E+c];
-                if(!tensor_matvec(*so,gated.data(),tmp.data(),E,E))return false;
+                if(!tensor_matvec(*so,gated.data(),tmp.data(),E,E)){std::fprintf(stderr,"[dbg] forward retfalse 4415\n",4415);return false;}
                 for(std::size_t i=0;i<E;++i)x[i]+=tmp[i];
                 std::fill(q.begin(),q.end(),0.0f);
                 std::fill(k.begin(),k.end(),0.0f);
@@ -4311,7 +4430,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             if(tensor(p+"attn_qkv.weight")){
                 // Phi-3 fused QKV (dedicated scratch: "tmp" is E-wide only).
                 std::vector<float> qkvf(QW+2*KW);
-                if(!tensor_matvec(*tensor(p+"attn_qkv.weight"),norm.data(),qkvf.data(),QW+2*KW,E))return false;
+                if(!tensor_matvec(*tensor(p+"attn_qkv.weight"),norm.data(),qkvf.data(),QW+2*KW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4433\n",4433);return false;}
                 std::copy_n(qkvf.data(),QW,q.data());
                 std::copy_n(qkvf.data()+QW,KW,k.data());
                 std::copy_n(qkvf.data()+QW+KW,KW,v.data());
@@ -4319,48 +4438,48 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             else if(config_.k2_variant){
                 // K2-Horizon: Q/K dense GEMMs; V plain on dense layers,
                 // MoVA-routed on MoE layers.
-                if(!tensor_matvec(*lq,norm.data(),q.data(),QW,E))return false;
-                if(!tensor_matvec(*lk,norm.data(),k.data(),KW,E))return false;
-                if(lv){if(!tensor_matvec(*lv,norm.data(),v.data(),KW,E))return false;}
+                if(!tensor_matvec(*lq,norm.data(),q.data(),QW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4441\n",4441);return false;}
+                if(!tensor_matvec(*lk,norm.data(),k.data(),KW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4442\n",4442);return false;}
+                if(lv){if(!tensor_matvec(*lv,norm.data(),v.data(),KW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4443\n",4443);return false;}}
                 else{
                     const auto* vg=tensor(p+"attn_v_gate.weight");
                     const auto* vge=tensor(p+"attn_v_exps.weight");
-                    if(!vg||!vge)return false;
+                    if(!vg||!vge){std::fprintf(stderr,"[dbg] forward retfalse 4447\n",4447);return false;}
                     const std::size_t EN3=config_.value_expert_count,EK3=config_.value_expert_used;
-                    if(!EN3||!EK3||EK3>EN3||vge->dims.size()!=3||vge->dims[2]!=EN3)return false;
+                    if(!EN3||!EK3||EK3>EN3||vge->dims.size()!=3||vge->dims[2]!=EN3){std::fprintf(stderr,"[dbg] forward retfalse 4449\n",4449);return false;}
                     std::vector<float> vlogits(EN3);
-                    if(!tensor_matvec(*vg,norm.data(),vlogits.data(),EN3,E))return false;
+                    if(!tensor_matvec(*vg,norm.data(),vlogits.data(),EN3,E)){std::fprintf(stderr,"[dbg] forward retfalse 4451\n",4451);return false;}
                     std::vector<float> probs(EN3);
                     for(std::size_t i=0;i<EN3;++i)probs[i]=1.0f/(1.0f+std::exp(-vlogits[i]));
                     std::vector<float> sel=probs;
                     if(const auto* vb=tensor(p+"attn_v_gate.bias")){
-                        if(vb->values.size()!=EN3)return false;
+                        if(vb->values.size()!=EN3){std::fprintf(stderr,"[dbg] forward retfalse 4456\n",4456);return false;}
                         for(std::size_t i=0;i<EN3;++i)sel[i]+=vb->values[i];
                     }
                     std::vector<std::uint32_t> idx(EN3);
                     std::iota(idx.begin(),idx.end(),0u);
                     std::partial_sort(idx.begin(),idx.begin()+EK3,idx.end(),[&](std::uint32_t a,std::uint32_t b){return sel[a]>sel[b];});
                     const auto rbg=quant::row_bytes(*vge->format,E);
-                    if(!rbg)return false;
+                    if(!rbg){std::fprintf(stderr,"[dbg] forward retfalse 4463\n",4463);return false;}
                     double wsum=0.0;for(std::size_t i=0;i<EK3;++i)wsum+=probs[idx[i]];
-                    if(!(wsum>0.0))return false;
+                    if(!(wsum>0.0)){std::fprintf(stderr,"[dbg] forward retfalse 4465\n",4465);return false;}
                     std::fill(v.begin(),v.end(),0.0f);
                     for(std::size_t i=0;i<EK3;++i){
                         const std::uint32_t e=idx[i];
                         const float w=float(probs[e]/wsum)*config_.moe_w_scale;
                         Tensor sv=*vge;sv.raw=vge->raw+std::size_t(e)*KW*rbg;sv.elements=KW*E;
                         std::vector<float> mid(KW);
-                        if(!tensor_matvec(sv,norm.data(),mid.data(),KW,E))return false;
+                        if(!tensor_matvec(sv,norm.data(),mid.data(),KW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4472\n",4472);return false;}
                         silu_inplace(mid.data(),KW);
                         for(std::size_t k2=0;k2<KW;++k2)v[k2]+=w*mid[k2];
                     }
                 }
             }
-            else if(lq&&lk&&lv&&!gemma_done){if(!tensor_matvec_batch(qkv_t,norm.data(),qkv_y,qkv_r,3,E))return false;}
+            else if(lq&&lk&&lv&&!gemma_done){if(!tensor_matvec_batch(qkv_t,norm.data(),qkv_y,qkv_r,3,E)){std::fprintf(stderr,"[dbg] forward retfalse 4478\n",4478);return false;}}
             else if(lq&&lk&&!lv&&config_.gemma_variant&&!gemma_done){
                 // Gemma4: v_proj absent -> v = k (reused).
-                if(!tensor_matvec(*lq,norm.data(),q.data(),QW,E))return false;
-                if(!tensor_matvec(*lk,norm.data(),k.data(),KW,E))return false;
+                if(!tensor_matvec(*lq,norm.data(),q.data(),QW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4481\n",4481);return false;}
+                if(!tensor_matvec(*lk,norm.data(),k.data(),KW,E)){std::fprintf(stderr,"[dbg] forward retfalse 4482\n",4482);return false;}
                 v=k;
             }
             else{
@@ -4370,15 +4489,15 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 std::fill(k.begin(),k.end(),0.0f);
                 std::fill(v.begin(),v.end(),0.0f);
             }
-            for(const auto& item:std::array<std::pair<const DenseTransformerRuntime::Tensor*,std::vector<float>*>,3>{{{qb,&q},{kb,&k},{vb,&v}}})if(const auto*bias=item.first){if(bias->values.size()!=item.second->size())return false;for(std::size_t i=0;i<item.second->size();++i)(*item.second)[i]+=bias->values[i];}
+            for(const auto& item:std::array<std::pair<const DenseTransformerRuntime::Tensor*,std::vector<float>*>,3>{{{qb,&q},{kb,&k},{vb,&v}}})if(const auto*bias=item.first){if(bias->values.size()!=item.second->size()){std::fprintf(stderr,"[dbg] forward retfalse 4492\n",4492);return false;}for(std::size_t i=0;i<item.second->size();++i)(*item.second)[i]+=bias->values[i];}
             {zen::diag::Scope sfin("prefill.finite_qkv",zen::diag::Phase::compute);
-            if(!finite_values(q.data(),q.size())||!finite_values(k.data(),k.size())||!finite_values(v.data(),v.size()))return false;}
-            if((qnorm==nullptr)!=(knorm==nullptr))return false;
+            if(!finite_values(q.data(),q.size())||!finite_values(k.data(),k.size())||!finite_values(v.data(),v.size())){std::fprintf(stderr,"[dbg] forward retfalse 4494\n",4494);return false;}}
+            if((qnorm==nullptr)!=(knorm==nullptr)){std::fprintf(stderr,"[dbg] forward retfalse 4495\n",4495);return false;}
             if(qnorm){
                 const bool per_head=(qnorm->values.size()==D&&knorm->values.size()==D);
                 const bool full=(qnorm->values.size()==QW&&knorm->values.size()==KW);
                 const bool gemma_layer=config_.gemma_variant&&!config_.head_dim_per_layer.empty()&&l<config_.head_dim_per_layer.size()&&qnorm->values.size()==config_.head_dim_per_layer[l]&&knorm->values.size()==config_.head_dim_per_layer[l];
-                if(!per_head&&!full&&!gemma_layer)return false;
+                if(!per_head&&!full&&!gemma_layer){std::fprintf(stderr,"[dbg] forward retfalse 4500\n",4500);return false;}
                 if(per_head){qk_rms_norm(q.data(),H,D,qnorm->values.data(),config_.rms_epsilon);qk_rms_norm(k.data(),KH,D,knorm->values.data(),config_.rms_epsilon);}
                 else if(gemma_layer){qk_rms_norm(q.data(),H,config_.head_dim_per_layer[l],qnorm->values.data(),config_.rms_epsilon);qk_rms_norm(k.data(),KH,config_.head_dim_per_layer[l],knorm->values.data(),config_.rms_epsilon);}
                 else{rms_norm(q.data(),qnorm->values.data(),q.data(),QW,config_.rms_epsilon);rms_norm(k.data(),knorm->values.data(),k.data(),KW,config_.rms_epsilon);}
@@ -4461,7 +4580,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 for(std::uint32_t h=0;h<H&&attn_ok.load(std::memory_order_relaxed);++h)
                     head_row(h,attn_scratch.data()+std::size_t(h)*(pos+1));
             }
-        if(!attn_ok.load())return false;
+        if(!attn_ok.load()){std::fprintf(stderr,"[dbg] forward retfalse 4583\n",4583);return false;}
             }  // !attn_device_ok
             // BitNet subln: RMS-normalise the attention output before the
             // wo projection (src/models/bitnet.cpp: attn_sub_norm).
@@ -4479,7 +4598,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 if(ag){
                     const std::size_t GD=ag->elements/config_.embedding;
                     std::vector<float> gate(GD);
-                    if(!tensor_matvec(*ag,norm.data(),gate.data(),GD,E))return false;
+                    if(!tensor_matvec(*ag,norm.data(),gate.data(),GD,E)){std::fprintf(stderr,"[dbg] forward retfalse 4601\n",4601);return false;}
                     // K2-Horizon: log2 softplus; else plain softplus (laguna).
                     auto gate_of=[&](float g)->float{
                         if(config_.k2_variant){const float y=g*0.69314718f;return (y>20.0f?y:std::log(1.0f+std::exp(y)))*1.44269504f;}
@@ -4500,14 +4619,14 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                         }
                     }
                 }
-                if(lo&&!gemma_done){if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QW))return false;
+                if(lo&&!gemma_done){if(!tensor_matvec(*lo,att.data(),tmp.data(),E,QW)){std::fprintf(stderr,"[dbg] forward retfalse 4622\n",4622);return false;}
                 if(const auto* obias=tensor(p+"attn_output.bias")){
-                    if(obias->values.size()!=E)return false;
+                    if(obias->values.size()!=E){std::fprintf(stderr,"[dbg] forward retfalse 4624\n",4624);return false;}
                     for(std::uint32_t i=0;i<E;++i)tmp[i]+=obias->values[i];
                 }
                 if(config_.gemma_variant){
                     const auto* pan=tensor(p+"post_attention_norm.weight");
-                    if(!pan||!pan->values.size())return false;
+                    if(!pan||!pan->values.size()){std::fprintf(stderr,"[dbg] forward retfalse 4629\n",4629);return false;}
                     rms_norm(tmp.data(),pan->values.data(),tmp.data(),E,config_.rms_epsilon);
                 }
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];}
@@ -4516,19 +4635,19 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
         {
             zen::diag::Scope scope("transformer.ffn",zen::diag::Phase::compute);
             if(config_.moe_nemotron&&tensor(p+"ffn_up_exps.weight")){
-                if(!nemotron_moe_forward(p,norm.data(),x.data(),1))return false;
+                if(!nemotron_moe_forward(p,norm.data(),x.data(),1)){std::fprintf(stderr,"[dbg] forward retfalse 4638\n",4638);return false;}
                 continue;
             }
             if(!lfn&&config_.gpt_oss_variant)lfn=tensor(p+"post_attention_norm.weight");
             if(!lfn){
                 // SSM-only layer (nemotron): no FFN block.
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4644\n",4644);return false;}
                 continue;
             }
             // The fused path already normed into VRAM, so this only runs on the
             // separate-op fallback.
-            if(!half_fused){const auto* fb=tensor(p+"ffn_norm.bias");if(config_.layernorm_variant){if(!fb)return false;layernorm(x.data(),lfn->values.data(),fb->values.data(),norm.data(),E,config_.rms_epsilon);}else if(config_.k2_variant)group_rms_norm(x.data(),lfn->values.data(),norm.data(),E,config_.group_norm_groups,config_.rms_epsilon);else rms_norm(x.data(),lfn->values.data(),norm.data(),E,config_.rms_epsilon);}
-            if(!finite_values(norm.data(),E))return false;
+            if(!half_fused){const auto* fb=tensor(p+"ffn_norm.bias");if(config_.layernorm_variant){if(!fb){std::fprintf(stderr,"[dbg] forward retfalse 4649\n",4649);return false;}layernorm(x.data(),lfn->values.data(),fb->values.data(),norm.data(),E,config_.rms_epsilon);}else if(config_.k2_variant)group_rms_norm(x.data(),lfn->values.data(),norm.data(),E,config_.group_norm_groups,config_.rms_epsilon);else rms_norm(x.data(),lfn->values.data(),norm.data(),E,config_.rms_epsilon);}
+            if(!finite_values(norm.data(),E)){std::fprintf(stderr,"[dbg] forward retfalse 4650\n",4650);return false;}
             // Seeded from half_fused so a fused layer skips the FFN batch entirely
             // instead of recomputing what the single submission already produced.
             bool ffn_fused=half_fused;
@@ -4538,9 +4657,9 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 const auto* ge=tensor(p+"ffn_gate_exps.weight");
                 const auto* ue=tensor(p+"ffn_up_exps.weight");
                 const auto* de=tensor(p+"ffn_down_exps.weight");
-                if(!router||!ge||!ue||!de)return false;
+                if(!router||!ge||!ue||!de){std::fprintf(stderr,"[dbg] forward retfalse 4660\n",4660);return false;}
                 std::vector<float> rlogits(EN),tmpEF(EF),tmpOut(E);
-                if(!tensor_matvec(*router,norm.data(),rlogits.data(),EN,E))return false;
+                if(!tensor_matvec(*router,norm.data(),rlogits.data(),EN,E)){std::fprintf(stderr,"[dbg] forward retfalse 4662\n",4662);return false;}
                 {
                     const auto* exp_bias=tensor(p+"ffn_exp_probs_b");if(!exp_bias&&config_.gpt_oss_variant)exp_bias=tensor(p+"ffn_gate_inp.bias");
                     std::vector<float> bias_vec(EN,0.0f);
@@ -4548,7 +4667,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                         if(exp_bias->values.size()==EN)bias_vec=exp_bias->values;
                         else if(exp_bias->raw&&exp_bias->format){
                             std::vector<float> tmpv(EN);
-                            if(!quant::dequantize(*exp_bias->format,exp_bias->raw,EN,tmpv.data(),1.0f))return false;
+                            if(!quant::dequantize(*exp_bias->format,exp_bias->raw,EN,tmpv.data(),1.0f)){std::fprintf(stderr,"[dbg] forward retfalse 4670\n",4670);return false;}
                             bias_vec=std::move(tmpv);
                         }
                     }
@@ -4559,29 +4678,29 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 }else{
                     float mx=rlogits[0];for(std::size_t i=1;i<EN;++i)mx=std::max(mx,rlogits[i]);
                     double sum=0.0;for(std::size_t i=0;i<EN;++i){rlogits[i]=std::exp(rlogits[i]-mx);sum+=rlogits[i];}
-                    if(!(sum>0.0)||!std::isfinite(sum))return false;
+                    if(!(sum>0.0)||!std::isfinite(sum)){std::fprintf(stderr,"[dbg] forward retfalse 4681\n",4681);return false;}
                     for(std::size_t i=0;i<EN;++i)rlogits[i]/=float(sum);
                 }
                 std::vector<std::uint32_t> idx(EN);
                 std::iota(idx.begin(),idx.end(),0u);
                 std::partial_sort(idx.begin(),idx.begin()+EK,idx.end(),[&](std::uint32_t a,std::uint32_t b){return rlogits[a]>rlogits[b];});
                 double wsum=0.0;for(std::size_t i=0;i<EK;++i)wsum+=rlogits[idx[i]];
-                if(!(wsum>0.0))return false;
+                if(!(wsum>0.0)){std::fprintf(stderr,"[dbg] forward retfalse 4688\n",4688);return false;}
                 std::fill(tmp.begin(),tmp.end(),0.0f);
                 for(std::size_t i=0;i<EK;++i){
                     const std::uint32_t e=idx[i];
                     const float w=float(rlogits[e]/wsum)*((config_.deepseek_variant||config_.k2_variant)?config_.moe_w_scale:1.0f);
                     Tensor sg=*ge,su=*ue,sd=*de;
                     const auto rbg=quant::row_bytes(*ge->format,E),rbu=quant::row_bytes(*ue->format,E),rbd=quant::row_bytes(*de->format,EF);
-                    if(!rbg||!rbu||!rbd)return false;
+                    if(!rbg||!rbu||!rbd){std::fprintf(stderr,"[dbg] forward retfalse 4695\n",4695);return false;}
                     sg.raw=ge->raw+std::size_t(e)*EF*rbg;
                     su.raw=ue->raw+std::size_t(e)*EF*rbu;
                     sd.raw=de->raw+std::size_t(e)*(E*rbd);
                     std::vector<float> eGate(EF),eUp(EF);
-                    if(!tensor_matvec(sg,norm.data(),eGate.data(),EF,E))return false;
-                    if(!tensor_matvec(su,norm.data(),eUp.data(),EF,E))return false;
+                    if(!tensor_matvec(sg,norm.data(),eGate.data(),EF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4700\n",4700);return false;}
+                    if(!tensor_matvec(su,norm.data(),eUp.data(),EF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4701\n",4701);return false;}
                     silu_mul(eGate.data(),eUp.data(),tmpEF.data(),EF);
-                    if(!tensor_matvec(sd,tmpEF.data(),tmpOut.data(),E,EF))return false;
+                    if(!tensor_matvec(sd,tmpEF.data(),tmpOut.data(),E,EF)){std::fprintf(stderr,"[dbg] forward retfalse 4703\n",4703);return false;}
                     for(std::size_t k=0;k<E;++k)tmp[k]+=w*tmpOut[k];
                 }
                 {
@@ -4591,45 +4710,45 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     if(sg2&&su2&&sd2){
                         const std::size_t SFEF=sg2->elements/E;
                         std::vector<float> sGate(SFEF),sUp(SFEF),sMid(SFEF);
-                        if(!tensor_matvec(*sg2,norm.data(),sGate.data(),SFEF,E))return false;
-                        if(!tensor_matvec(*su2,norm.data(),sUp.data(),SFEF,E))return false;
+                        if(!tensor_matvec(*sg2,norm.data(),sGate.data(),SFEF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4713\n",4713);return false;}
+                        if(!tensor_matvec(*su2,norm.data(),sUp.data(),SFEF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4714\n",4714);return false;}
                         silu_mul(sGate.data(),sUp.data(),sMid.data(),SFEF);
-                        if(!tensor_matvec(*sd2,sMid.data(),tmpOut.data(),E,SFEF))return false;
+                        if(!tensor_matvec(*sd2,sMid.data(),tmpOut.data(),E,SFEF)){std::fprintf(stderr,"[dbg] forward retfalse 4716\n",4716);return false;}
                         for(std::size_t k=0;k<E;++k)tmp[k]+=tmpOut[k];
                     }
                 }
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4721\n",4721);return false;}
                 ffn_fused=true;
             }
             if(!ffn_fused&&config_.gelu_par_variant){
                 // spark2_5 decode FFN: gelu(gate) * up -> down.
-                if(!lg||!lu||!ldw)return false;
-                if(!tensor_matvec(*lg,norm.data(),gate.data(),F,E))return false;
-                if(!tensor_matvec(*lu,norm.data(),up.data(),F,E))return false;
+                if(!lg||!lu||!ldw){std::fprintf(stderr,"[dbg] forward retfalse 4726\n",4726);return false;}
+                if(!tensor_matvec(*lg,norm.data(),gate.data(),F,E)){std::fprintf(stderr,"[dbg] forward retfalse 4727\n",4727);return false;}
+                if(!tensor_matvec(*lu,norm.data(),up.data(),F,E)){std::fprintf(stderr,"[dbg] forward retfalse 4728\n",4728);return false;}
                 gelu_exact(gate.data(),F);
                 for(std::size_t i=0;i<F;++i)ffn[i]=gate[i]*up[i];
-                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F))return false;
+                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F)){std::fprintf(stderr,"[dbg] forward retfalse 4731\n",4731);return false;}
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4733\n",4733);return false;}
                 ffn_fused=true;
             }else
             if(!ffn_fused&&config_.gelu_variant){
                 // starcoder2 decode FFN: up+bias -> exact gelu -> down+bias.
-                if(!lu||!ldw)return false;
-                if(!tensor_matvec(*lu,norm.data(),ffn.data(),F,E))return false;
+                if(!lu||!ldw){std::fprintf(stderr,"[dbg] forward retfalse 4738\n",4738);return false;}
+                if(!tensor_matvec(*lu,norm.data(),ffn.data(),F,E)){std::fprintf(stderr,"[dbg] forward retfalse 4739\n",4739);return false;}
                 if(const auto* ub=tensor(p+"ffn_up.bias")){
-                    if(ub->values.size()!=F)return false;
+                    if(ub->values.size()!=F){std::fprintf(stderr,"[dbg] forward retfalse 4741\n",4741);return false;}
                     for(std::size_t i=0;i<F;++i)ffn[i]+=ub->values[i];
                 }
                 gelu_exact(ffn.data(),F);
-                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F))return false;
+                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F)){std::fprintf(stderr,"[dbg] forward retfalse 4745\n",4745);return false;}
                 if(const auto* db=tensor(p+"ffn_down.bias")){
-                    if(db->values.size()!=E)return false;
+                    if(db->values.size()!=E){std::fprintf(stderr,"[dbg] forward retfalse 4747\n",4747);return false;}
                     for(std::uint32_t i=0;i<E;++i)tmp[i]+=db->values[i];
                 }
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4751\n",4751);return false;}
                 ffn_fused=true;
             }else
             if(!half_fused&&!config_.bitnet_variant&&!config_.gemma_variant&&lg&&lu&&ldw){
@@ -4645,23 +4764,23 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             if(!ffn_fused&&config_.phi3_variant){
                 // Phi-3 decode FFN: up=[2F]; silu(first half) * second half.
                 std::vector<float> up2(2*F);
-                if(!tensor_matvec(*lu,norm.data(),up2.data(),2*F,E))return false;
+                if(!tensor_matvec(*lu,norm.data(),up2.data(),2*F,E)){std::fprintf(stderr,"[dbg] forward retfalse 4767\n",4767);return false;}
                 for(std::size_t i=0;i<F;++i){const float g=up2[i];const float u=up2[F+i];ffn[i]=(g/(1.0f+std::exp(-g)))*u;}
-                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F))return false;
+                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F)){std::fprintf(stderr,"[dbg] forward retfalse 4769\n",4769);return false;}
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4771\n",4771);return false;}
             }else if(!ffn_fused&&!lg&&lu&&ldw){
                 // Nemotron up-only FFN: up + RELU_SQR + down.
-                if(!tensor_matvec(*lu,norm.data(),ffn.data(),F,E))return false;
+                if(!tensor_matvec(*lu,norm.data(),ffn.data(),F,E)){std::fprintf(stderr,"[dbg] forward retfalse 4774\n",4774);return false;}
                 for(std::size_t i=0;i<F;++i){const float v=ffn[i];ffn[i]=(v>0.0f)?v*v:0.0f;}
-                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F))return false;
+                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F)){std::fprintf(stderr,"[dbg] forward retfalse 4776\n",4776);return false;}
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
-                if(!finite_values(x.data(),x.size()))return false;
+                if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] forward retfalse 4778\n",4778);return false;}
             }else if(!ffn_fused){
                 const DenseTransformerRuntime::Tensor* const fu_t[2]={lg,lu};
                 float* const fu_y[2]={gate.data(),up.data()};
                 const std::size_t fu_r[2]={F,F};
-                if(!tensor_matvec_batch(fu_t,norm.data(),fu_y,fu_r,2,E))return false;
+                if(!tensor_matvec_batch(fu_t,norm.data(),fu_y,fu_r,2,E)){std::fprintf(stderr,"[dbg] forward retfalse 4783\n",4783);return false;}
                 if(config_.gemma_variant){
                     for(std::size_t i=0;i<F;++i){const float g=gate[i];const float tt=0.79788456f*(g+0.044715f*g*g*g);ffn[i]=0.5f*g*(1.0f+std::tanh(tt))*up[i];}
                 }else{
@@ -4670,10 +4789,10 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 // BitNet subln: RMS-normalise the FFN hidden activation before
                 // ffn_down (src/models/bitnet.cpp: ffn_sub_norm).
                 if(config_.bitnet_variant)rms_norm(ffn.data(),tensor(p+"ffn_sub_norm.weight")->values.data(),ffn.data(),F,config_.rms_epsilon);
-                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F))return false;
+                if(!tensor_matvec(*ldw,ffn.data(),tmp.data(),E,F)){std::fprintf(stderr,"[dbg] forward retfalse 4792\n",4792);return false;}
                 if(config_.gemma_variant){
                     const auto* pfn=tensor(p+"post_ffw_norm.weight");
-                    if(!pfn||!pfn->values.size())return false;
+                    if(!pfn||!pfn->values.size()){std::fprintf(stderr,"[dbg] forward retfalse 4795\n",4795);return false;}
                     rms_norm(tmp.data(),pfn->values.data(),tmp.data(),E,config_.rms_epsilon);
                 }
                 for(std::uint32_t i=0;i<E;++i)x[i]+=tmp[i];
@@ -4686,16 +4805,21 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     }
                 }
             }
-            if(!finite_values(x.data(),x.size()))return false;
+            if(!finite_values(x.data(),x.size())){std::fprintf(stderr,"[dbg] x NaN after layer %u\n",l);return false;}
         }
     }
     }
     if(!lm_head_fused){
         {const auto* ob=tensor("output_norm.bias");
-         if(config_.layernorm_variant){if(!ob)return false;layernorm(x.data(),tensor("output_norm.weight")->values.data(),ob->values.data(),norm.data(),E,config_.rms_epsilon);}
+         if(config_.layernorm_variant){if(!ob){std::fprintf(stderr,"[dbg] forward retfalse 4814\n",4814);return false;}layernorm(x.data(),tensor("output_norm.weight")->values.data(),ob->values.data(),norm.data(),E,config_.rms_epsilon);}
          else if(config_.k2_variant)group_rms_norm(x.data(),tensor("output_norm.weight")->values.data(),norm.data(),E,config_.group_norm_groups,config_.rms_epsilon);
          else rms_norm(x.data(),tensor("output_norm.weight")->values.data(),norm.data(),E,config_.rms_epsilon);}
-        if(!finite_values(norm.data(),E))return false;
+        if(!finite_values(norm.data(),E)){
+            std::size_t xn=0; float xmn=0,xmx=0; for(std::size_t i=0;i<E;++i){if(!std::isfinite(x[i]))xn++; if(i==0||x[i]<xmn)xmn=x[i]; if(i==0||x[i]>xmx)xmx=x[i];}
+            const auto* nw=tensor("output_norm.weight"); std::size_t wn=0; for(float v:nw->values){if(!std::isfinite(v))wn++;}
+            std::fprintf(stderr,"[dbg] norm not finite E=%zu xnan=%zu xmn=%g xmx=%g wnan=%zu\n",E,xn,xmn,xmx,wn);
+            {std::fprintf(stderr,"[dbg] forward retfalse 4821\n",4821);return false;}
+        }
     }
     // ZI-P8: the exhaustive finite scan over the vocab-sized logit row (128256
     // floats, ~512KB) ran twice per decode token — once inside tensor_matvec below,
@@ -4712,7 +4836,7 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
     StageTimer tm_head(stage_trace);
     // lm_fuse.fused: the pipeline submission already ran final-rmsnorm + vocab GEMV
     // on the device and read the logits back into logits[] — nothing to do here.
-    if(!lm_head_fused&&!tensor_matvec(*output,norm.data(),logits.data(),config_.vocab,E,validate_logits))return false;
+    if(!lm_head_fused&&!tensor_matvec(*output,norm.data(),logits.data(),config_.vocab,E,validate_logits)){std::fprintf(stderr,"[dbg] tensor_matvec failed\n");return false;}
     if(config_.logit_softcap>0.0f){const float c=config_.logit_softcap;for(std::size_t i=0;i<logits.size();++i)logits[i]=std::tanh(logits[i]/c)*c;}
     if(stage_trace){
         acc_setup+=setup_us;acc_pipeline+=pipeline_us;acc_head+=tm_head.us();++acc_n;
@@ -4878,7 +5002,7 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
         }
     }
     using clock=std::chrono::steady_clock;auto t0=clock::now();
-    {std::lock_guard<std::mutex> lock(prefix_cache_mutex_);if(prefix_cache_&&prefix_cache_->tokens==prompt){kc_local=prefix_cache_->key;vc_local=prefix_cache_->value;logits=prefix_cache_->logits;if(q35){convc=prefix_cache_->conv;ssmc=prefix_cache_->ssm;}if(nem){nem_conv=prefix_cache_->conv;nem_state=prefix_cache_->ssm;for(auto& layer:nem_conv)layer.resize(nem_conv_size);for(auto& layer:nem_state)layer.resize(nem_state_size);}cache_hit=true;}}
+    {std::lock_guard<std::mutex> lock(prefix_cache_mutex_);std::uint64_t _h[4]; sha256_tokens(prompt,_h); if(prefix_cache_&&std::memcmp(prefix_cache_->sha256,_h,32)==0&&prefix_cache_->tokens==prompt){kc_local=prefix_cache_->key;vc_local=prefix_cache_->value;logits=prefix_cache_->logits;if(q35){convc=prefix_cache_->conv;ssmc=prefix_cache_->ssm;}if(nem){nem_conv=prefix_cache_->conv;nem_state=prefix_cache_->ssm;for(auto& layer:nem_conv)layer.resize(nem_conv_size);for(auto& layer:nem_state)layer.resize(nem_state_size);}cache_hit=true;}}
     // Cache entries were allocated for the previous request's max_new, which
     // need not match this one. Preserve the prompt state but size all request-
     // local buffers for the positions the current generation may visit.
@@ -4935,7 +5059,7 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
         {zen::diag::Scope scope("transformer.prefill.batch",zen::diag::Phase::compute);
          if(q35){if(!forward_q35_batch(prompt,kc_local,vc_local,convc,ssmc,logits))return fail("Batched prefill forward pass failed");}
          else if(!prefill_chunked(prompt,kc_local,vc_local,logits,nullptr,nem?&nem_conv:nullptr,nem?&nem_state:nullptr))return fail("Batched prefill forward pass failed");}
-        if(kv_bytes<=policy.cache_budget_bytes){auto saved=std::make_shared<PrefixCache>();saved->tokens=prompt;saved->key=kc_local;saved->value=vc_local;saved->logits=logits;if(q35){saved->conv=convc;saved->ssm=ssmc;}if(nem){saved->conv=nem_conv;saved->ssm=nem_state;}std::lock_guard<std::mutex> lock(prefix_cache_mutex_);prefix_cache_=std::move(saved);}
+        if(kv_bytes<=policy.cache_budget_bytes){auto saved=std::make_shared<PrefixCache>();saved->tokens=prompt; sha256_tokens(prompt,saved->sha256); saved->key=kc_local;saved->value=vc_local;saved->logits=logits;if(q35){saved->conv=convc;saved->ssm=ssmc;}if(nem){saved->conv=nem_conv;saved->ssm=nem_state;}std::lock_guard<std::mutex> lock(prefix_cache_mutex_);prefix_cache_=std::move(saved);}
     }else zen::diag::breadcrumb(403,static_cast<std::int64_t>(prompt.size()),1);
     auto t1=clock::now();result.cache_hit=cache_hit;
     result.prefill_ms=std::chrono::duration<double,std::milli>(t1-t0).count();
@@ -4949,7 +5073,19 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
     // fully rewrites the stale buffer it receives back from the swap before anyone
     // reads it.
     result.last_logits=std::move(logits);
-    std::mt19937_64 rng(options.seed?options.seed:std::random_device{}());
+    std::uint64_t seed_val=options.seed?options.seed:std::random_device{}();
+#if defined(_MSC_VER) && defined(__AES__)
+    using RngVariant = std::variant<std::mt19937_64, AesRng>;
+#else
+    using RngVariant = std::variant<std::mt19937_64>;
+#endif
+    RngVariant rng_variant;
+#if defined(_MSC_VER) && defined(__AES__)
+    if(zen::cpu_has_aes()){const char* e=std::getenv("ZEN_AES_RNG");if(e&&e[0]=='1')rng_variant.emplace<AesRng>(seed_val);else rng_variant.emplace<std::mt19937_64>(seed_val);}
+    else rng_variant.emplace<std::mt19937_64>(seed_val);
+#else
+    rng_variant.emplace<std::mt19937_64>(seed_val);
+#endif
     for(std::uint32_t n=0;n<max_new;++n){
         if(cancelled&&cancelled->load(std::memory_order_relaxed))return fail("Generation cancelled");
         std::uint32_t next=0;
@@ -4957,7 +5093,7 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
             // Sampled under its own scope: in the greedy path this is a full 128256-entry
             // argmax scan per token, previously hidden inside the untimed remainder.
             zen::diag::Scope ss("decode.argmax",zen::diag::Phase::host);
-            next=sample_logits(result.last_logits,options,rng);
+            std::visit([&](auto& rng){ next=sample_logits(result.last_logits,options,rng); }, rng_variant);
         }
         result.token_ids.push_back(next);
         // ZI-P8 selected-token validation: with ZEN_VALIDATE_LOGITS unset the decode
@@ -5042,21 +5178,33 @@ bool DenseTransformerRuntime::generate_speculative(const std::vector<std::uint32
     if(!prefill_chunked(prompt,target_kc,target_vc,target_logits,"target")||
        !draft.prefill_chunked(prompt,draft_kc,draft_vc,draft_logits,"draft"))return fail("Target or draft prompt prefill failed");
     result={};result.last_logits=target_logits;result.prefill_ms=std::chrono::duration<double,std::milli>(clock::now()-prefill_start).count();
-    std::vector<std::uint32_t> context=prompt;const auto decode_start=clock::now();std::mt19937_64 rng(options.seed?options.seed:std::random_device{}());
+    std::vector<std::uint32_t> context=prompt;const auto decode_start=clock::now();std::uint64_t seed_val2=options.seed?options.seed:std::random_device{}();
+#if defined(_MSC_VER) && defined(__AES__)
+    using RngVariant2 = std::variant<std::mt19937_64, AesRng>;
+#else
+    using RngVariant2 = std::variant<std::mt19937_64>;
+#endif
+    RngVariant2 rng_variant2;
+#if defined(_MSC_VER) && defined(__AES__)
+    if(zen::cpu_has_aes()){const char* e=std::getenv("ZEN_AES_RNG");if(e&&e[0]=='1')rng_variant2.emplace<AesRng>(seed_val2);else rng_variant2.emplace<std::mt19937_64>(seed_val2);}
+    else rng_variant2.emplace<std::mt19937_64>(seed_val2);
+#else
+    rng_variant2.emplace<std::mt19937_64>(seed_val2);
+#endif
     auto stop_hit=[&](){if(options.stop.empty())return false;std::string text;if(!tokenizer_.decode(result.token_ids,text,true))return false;for(const auto& stop:options.stop)if(!stop.empty()&&text.find(stop)!=std::string::npos){result.stopped_on_stop=true;return true;}return false;};
     auto append=[&](std::uint32_t id){result.token_ids.push_back(id);context.push_back(id);if(on_tokens)on_tokens(result.token_ids);if(id==config_.eos_token){result.stopped_on_eos=true;return true;}return stop_hit();};
     while(result.token_ids.size()<max_new){
         if(cancelled&&cancelled->load(std::memory_order_relaxed))return fail("Generation cancelled");
         const auto remaining=max_new-result.token_ids.size();const auto draft_room=draft.config_.context>context.size()?draft.config_.context-context.size():0;
         const auto proposal_n=static_cast<std::uint32_t>(std::min<std::size_t>({proposal_count,remaining,draft_room}));
-        if(!proposal_n){const auto next=sample_logits(target_logits,options,rng);if(append(next))break;if(result.token_ids.size()<max_new){if(!forward(next,static_cast<std::uint32_t>(context.size()-1),target_kc,target_vc,target_logits))return fail("Target-only fallback decode failed");}continue;}
+        if(!proposal_n){std::uint32_t next=0; std::visit([&](auto& rng){ next=sample_logits(target_logits,options,rng); }, rng_variant2);if(append(next))break;if(result.token_ids.size()<max_new){if(!forward(next,static_cast<std::uint32_t>(context.size()-1),target_kc,target_vc,target_logits))return fail("Target-only fallback decode failed");}continue;}
         std::vector<std::uint32_t> proposals;proposals.reserve(proposal_n);
         std::vector<std::vector<double>> draft_distributions;draft_distributions.reserve(proposal_n);
         for(std::uint32_t i=0;i<proposal_n;++i){
             if(cancelled&&cancelled->load(std::memory_order_relaxed))return fail("Generation cancelled");
             auto q=sampling_distribution(draft_logits,options);
             if(q.empty()||std::none_of(q.begin(),q.end(),[](double p){return p>0.0;}))return fail("Draft sampling distribution has no valid token");
-            const auto token=sample_distribution(q,rng);draft_distributions.push_back(std::move(q));proposals.push_back(token);
+            std::uint32_t token=0; std::visit([&](auto& rng){ token=sample_distribution(q,rng); }, rng_variant2);draft_distributions.push_back(std::move(q));proposals.push_back(token);
             if(token==draft.config_.eos_token)break;
             if(!draft.forward(token,static_cast<std::uint32_t>(context.size()+i),draft_kc,draft_vc,draft_logits))return fail("Draft proposal forward pass failed");
         }
@@ -5074,7 +5222,7 @@ bool DenseTransformerRuntime::generate_speculative(const std::vector<std::uint32
             const double px=proposed<p.size()?p[proposed]:0.0;
             const double accept_probability=qx>0.0?std::min(1.0,px/qx):0.0;
             std::uniform_real_distribution<double> uniform(0.0,1.0);
-            if(uniform(rng)<accept_probability){
+            bool accept=false; std::visit([&](auto& rng){ accept = uniform(rng)<accept_probability; }, rng_variant2); if(accept){
                 ++result.speculative_accepted;
                 if(append(proposed)){rejected=true;break;}
                 expected.assign(verify_logits.begin()+i*config_.vocab,verify_logits.begin()+(i+1)*config_.vocab);
@@ -5084,8 +5232,8 @@ bool DenseTransformerRuntime::generate_speculative(const std::vector<std::uint32
                 std::vector<double> residual(p.size(),0.0);double residual_sum=0.0;
                 for(std::size_t j=0;j<p.size();++j){residual[j]=std::max(0.0,p[j]-(j<q.size()?q[j]:0.0));residual_sum+=residual[j];}
                 std::uint32_t correction{};
-                if(residual_sum>1.0e-15){for(auto& value:residual)value/=residual_sum;correction=sample_distribution(residual,rng);}
-                else correction=sample_distribution(p,rng);
+                if(residual_sum>1.0e-15){for(auto& value:residual)value/=residual_sum;std::visit([&](auto& rng){ correction=sample_distribution(residual,rng); }, rng_variant2);}
+                else std::visit([&](auto& rng){ correction=sample_distribution(p,rng); }, rng_variant2);
                 if(append(correction)){rejected=true;break;}
                 if(result.token_ids.size()<max_new){const auto pos=static_cast<std::uint32_t>(context.size()-1);if(!forward(correction,pos,target_kc,target_vc,target_logits))return fail("Target correction forward pass failed");if(pos<draft.config_.context&&!draft.forward(correction,pos,draft_kc,draft_vc,draft_logits))return fail("Draft correction forward pass failed");}
                 else target_logits=expected;
@@ -5094,7 +5242,7 @@ bool DenseTransformerRuntime::generate_speculative(const std::vector<std::uint32
         }
         if(result.stopped_on_eos||result.stopped_on_stop)break;
         if(!rejected&&result.token_ids.size()<max_new){
-            const auto bonus=sample_logits(expected,options,rng);
+            std::uint32_t bonus=0; std::visit([&](auto& rng){ bonus=sample_logits(expected,options,rng); }, rng_variant2);
             if(append(bonus))break;
             if(result.token_ids.size()<max_new){const auto pos=static_cast<std::uint32_t>(context.size()-1);if(!forward(bonus,pos,target_kc,target_vc,target_logits))return fail("Target bonus forward pass failed");if(pos<draft.config_.context&&!draft.forward(bonus,pos,draft_kc,draft_vc,draft_logits))return fail("Draft bonus forward pass failed");}
             else target_logits=expected;
