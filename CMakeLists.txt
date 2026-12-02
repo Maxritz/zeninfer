@@ -17,6 +17,10 @@ set(ZEN_HIP_ROCM_DIR "" CACHE PATH "ROCm install root containing bin/hipcc")
 set(ZEN_HIP_ARCH "gfx1201" CACHE STRING "AMDGPU target for the HIP kernels")
 set(ZEN_GGUF_FIXTURE_1 "" CACHE FILEPATH "Optional real GGUF fixture for runtime CTest")
 set(ZEN_GGUF_FIXTURE_2 "" CACHE FILEPATH "Optional second real GGUF fixture for runtime CTest")
+# A real MoE GGUF for the expert-cache token parity test (cache on vs off). Left empty
+# or pointing at a missing file, that test reports itself skipped instead of passing.
+set(ZEN_MOE_CACHE_MODEL "$ENV{ZEN_MOE_CACHE_MODEL}" CACHE FILEPATH
+    "GGUF MoE model for the expert-cache parity CTest")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -602,6 +606,17 @@ if(ZEN_BUILD_TESTS)
   # The same model loaded twice in one process must produce the same tokens. ZEN_BACKEND
   # makes the runtime use the D3D12 path when the machine has it, which is where the
   # weight residency lives; without it the check still covers the reload bookkeeping.
+  # Expert cache: the ring only moves bytes, so a cached decode must produce the same
+  # token ids as the mmap path. Skips (77) unless ZEN_MOE_CACHE_MODEL names a real MoE
+  # GGUF; the script also demands non-zero ring hits, so an inert cache cannot pass.
+  if(TARGET zen_generate_ids AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
+    add_test(NAME zen_moe_expert_cache_parity
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_generate_ids>
+                     "-DMODEL=${ZEN_MOE_CACHE_MODEL}"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/moe_expert_cache_parity.cmake)
+    set_tests_properties(zen_moe_expert_cache_parity PROPERTIES
+      LABELS "runtime;gguf;moe;parity" TIMEOUT 300 SKIP_RETURN_CODE 77)
+  endif()
   if(TARGET zen_reload_check)
     add_test(NAME zen_reload_same_model
              COMMAND zen_reload_check "${ZEN_QWEN2_SYNTHETIC}" --prompt-ids 1,2,3,4 --max-new 4)

@@ -11,7 +11,8 @@ cmake -S . -B build-dx12-new -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DZEN_BUILD_D3D12=ON -DZEN_BUILD_TESTS=ON ^
   -DZEN_DXC_DIR=%~dp0..\dxstuff\dxc-rel\bin\x64 ^
   -DZEN_D3D12_AGILITY_DIR=%~dp0..\dxstuff\agility ^
-  -DZEN_DSTORAGE_DIR=%~dp0..\dxstuff\directstorage
+  -DZEN_DSTORAGE_DIR=%~dp0..\dxstuff\directstorage ^
+  -DZEN_MOE_CACHE_MODEL=C:\models\Tiny-Moe.Q4_K_M.gguf
 if errorlevel 1 exit /b 1
 cmake --build build-dx12-new
 exit /b %errorlevel%
