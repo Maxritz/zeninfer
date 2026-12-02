@@ -28,7 +28,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
-add_library(zen_core STATIC src/cpu_features.cpp src/attention.cpp src/compute_pool.cpp src/diagnostics.cpp src/resource_governor.cpp src/model_ir.cpp src/chat_template.cpp src/execution_planner.cpp src/quant.cpp src/gguf.cpp src/tokenizer.cpp src/expert_cache.cpp kernels/scalar.cpp)
+add_library(zen_core STATIC src/cpu_features.cpp src/attention.cpp src/compute_pool.cpp src/diagnostics.cpp src/resource_governor.cpp src/model_ir.cpp src/chat_template.cpp src/execution_planner.cpp src/quant.cpp src/gguf.cpp src/tokenizer.cpp src/expert_cache.cpp src/turbo_kv.cpp kernels/scalar.cpp)
 target_include_directories(zen_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(zen_core PUBLIC Threads::Threads)
 target_compile_definitions(zen_core PUBLIC ZEN_VERSION="0.4.5-alpha")
@@ -441,6 +441,9 @@ add_executable(zen_decode_parity_dump tools/decode_parity_dump.cpp)
 target_link_libraries(zen_decode_parity_dump PRIVATE zen_model_adapters)
 
 # Deterministic architecture-kernel micro-models. These are not production GGUF runtimes.
+add_executable(zen_turbo_kv_selftest tools/turbo_kv_selftest.cpp)
+target_link_libraries(zen_turbo_kv_selftest PRIVATE zen_core)
+
 add_executable(zen_arch_microbench tools/architecture_microbench.cpp)
 if(MSVC)
   target_compile_options(zen_arch_microbench PRIVATE /O2 /W4 /permissive- /EHsc)
@@ -582,6 +585,8 @@ if(ZEN_BUILD_TESTS)
     add_test(NAME zen_governance_check COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/.zeninfer-governance-check.py")
     set_tests_properties(zen_governance_check PROPERTIES LABELS "governance;docs" TIMEOUT 60)
   endif()
+  add_test(NAME zen_turbo_kv_selftest COMMAND zen_turbo_kv_selftest)
+  set_tests_properties(zen_turbo_kv_selftest PROPERTIES LABELS "kv;quant;correctness" TIMEOUT 60)
   add_test(NAME zen_arch_micro_models COMMAND zen_arch_microbench
     "${CMAKE_CURRENT_SOURCE_DIR}/models/synthetic/qwen3-moe-tiny.zenmodel"
     "${CMAKE_CURRENT_SOURCE_DIR}/models/synthetic/bitnet-tiny.zenmodel"
