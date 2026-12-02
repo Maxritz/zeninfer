@@ -63,6 +63,11 @@ struct Caps {
 
     // --- external capabilities ---------------------------------------------
     bool directstorage{};  // dstorage.dll + a device the runtime accepts
+    // D3D12SDKVersion this executable exports (722 == Agility redist staged beside
+    // the binaries, 0 == inbox). Reading it here is also what links the export into
+    // every executable that opens a device through this probe: without a reference
+    // the linker drops that object and the loader quietly falls back to System32.
+    unsigned agility_sdk_version{};
     bool npu{};            // a ComputeAccelerator PnP device exists on the machine
     char npu_name[128]{};
 

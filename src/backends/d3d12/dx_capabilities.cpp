@@ -2,6 +2,7 @@
 // can do. Everything the backend selects on (kernel variants, residency policy,
 // whether weights can be written straight into GPU memory) is decided from this.
 #include "zen/dx_capabilities.h"
+#include "zen/d3d12_backend.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -15,6 +16,9 @@
 #include <dxgi1_6.h>
 #include <setupapi.h>
 #include <wrl/client.h>
+#if defined(ZEN_HAS_DSTORAGE)
+#include <dstorage.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -144,12 +148,44 @@ void query_npu(Caps& c) {
     SetupDiDestroyDeviceInfoList(info);
 }
 
+// Path of a DLL if it is already loaded in this process, else "(not loaded)".
+std::string loaded_module_path(const char* module) {
+    const HMODULE handle = GetModuleHandleA(module);
+    if (!handle) return "(not loaded)";
+    char path[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameA(handle, path, MAX_PATH);
+    return n ? std::string(path, n) : std::string("(unknown)");
+}
+
 bool probe_directstorage() {
 #if defined(ZEN_HAS_DSTORAGE)
     // The import alone is not proof: dstorage.dll resolves dstoragecore.dll at
     // runtime, so ask the factory. A machine without the redistributable fails
     // here rather than at the first read.
-    return true;
+    //
+    // Asking the factory also selects which copy is in use: the loader resolves
+    // dstorage.dll from the application directory before System32, and that DLL
+    // resolves its own core from its own directory. The build stages both from
+    // ZEN_DSTORAGE_DIR beside the binaries, so this is the staged redist or nothing.
+    //
+    // Loaded by name rather than through the import library, because a hard import
+    // would make dstorage.dll a start-up dependency of every executable that probes
+    // capabilities: a machine without the redistributable must still open the device
+    // and simply report DirectStorage as unavailable.
+    using GetFactoryFn = HRESULT (WINAPI*)(REFIID, void**);
+    const HMODULE lib = LoadLibraryW(L"dstorage.dll");
+    if (!lib) return false;
+    const auto get_factory = reinterpret_cast<GetFactoryFn>(
+        reinterpret_cast<void*>(GetProcAddress(lib, "DStorageGetFactory")));
+    if (!get_factory) return false;
+    // Deliberately not freed: the runtime is used again by dstorage_loader.cpp, and
+    // a released-but-still-imported module cannot be loaded a second time.
+    Microsoft::WRL::ComPtr<IDStorageFactory> factory;
+    const HRESULT hr = get_factory(IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr) && factory) return true;
+    if (std::getenv("ZEN_DEBUG_CAPS"))
+        std::fprintf(stderr, "[caps] DStorageGetFactory hr=0x%08lx\n", static_cast<unsigned long>(hr));
+    return false;
 #else
     return false;
 #endif
@@ -222,10 +258,20 @@ const Caps& caps(bool force) noexcept {
 
     const AdapterChoice& chosen = adapters[static_cast<std::size_t>(pick)];
     ComPtr<ID3D12Device> device;
-    if (FAILED(D3D12CreateDevice(chosen.adapter.Get(), D3D_FEATURE_LEVEL_11_0,
-                                 IID_PPV_ARGS(&device)))) {
+    const HRESULT create_hr = D3D12CreateDevice(chosen.adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+                                                IID_PPV_ARGS(&device));
+    if (FAILED(create_hr)) {
+        // The code matters: 0x887E0003 is D3D12_ERROR_INVALID_REDIST, which means the
+        // Agility redist this executable pinned (D3D12SDKVersion) is not the one the
+        // loader ended up with, not that the adapter cannot run D3D12 at all.
         std::snprintf(g_caps.notes, sizeof(g_caps.notes),
-                      "D3D12CreateDevice failed on '%ls'", chosen.desc.Description);
+                      "D3D12CreateDevice failed on '%ls' hr=0x%08lx (%s)", chosen.desc.Description,
+                      static_cast<unsigned long>(create_hr),
+                      loaded_module_path("D3D12Core.dll").c_str());
+        if (std::getenv("ZEN_DEBUG_CAPS"))
+            std::fprintf(stderr, "[caps] agility=%u D3D12Core=%s\n",
+                         zen::d3d12::agility_version(),
+                         loaded_module_path("D3D12Core.dll").c_str());
         return g_caps;
     }
 
@@ -318,6 +364,8 @@ const Caps& caps(bool force) noexcept {
 
 #if defined(ZEN_HAS_DSTORAGE)
     g_caps.directstorage = probe_directstorage();
+    // Also the reference that keeps agility_export's D3D12SDKVersion in this image.
+    g_caps.agility_sdk_version = zen::d3d12::agility_version();
 #endif
     query_npu(g_caps);
 
@@ -440,6 +488,12 @@ void print_report(std::FILE* out) noexcept {
                  c.gpu_upload_heap ? " (ReBAR-class: zero-copy weights)" : "");
     std::fprintf(out, "  unified memory   : %s\n", c.uma ? "yes" : "no");
     std::fprintf(out, "  DirectStorage    : %s\n", c.directstorage ? "yes" : "no");
+    // Where each external runtime was actually loaded from. The staged copies beside
+    // the exe win over any system installation, and a run that silently picked up a
+    // different build is the first thing to rule out when a device or read fails.
+    std::fprintf(out, "  runtimes         : D3D12Core=%s dstorage=%s agility=%u\n",
+                 loaded_module_path("D3D12Core.dll").c_str(),
+                 loaded_module_path("dstorage.dll").c_str(), c.agility_sdk_version);
     std::fprintf(out, "  NPU              : %s\n", c.npu ? c.npu_name : "none");
     std::fprintf(out, "  decision         : %s\n", c.notes);
     std::fflush(out);

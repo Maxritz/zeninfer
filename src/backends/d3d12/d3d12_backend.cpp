@@ -493,7 +493,7 @@ bool init_locked(State& s) noexcept {
     s.info.shared_memory = c.adapter.shared_memory;
     s.info.feature_level = c.adapter.feature_level;
     s.info.gpu_upload_heap_supported = c.gpu_upload_heap;
-    s.info.agility_sdk_version = 0;
+    s.info.agility_sdk_version = agility_version();
     s.info.local_budget = c.adapter.local_budget;
     s.info.local_usage = c.adapter.local_usage;
     std::snprintf(s.info.name, sizeof(s.info.name), "%s", c.adapter.name);

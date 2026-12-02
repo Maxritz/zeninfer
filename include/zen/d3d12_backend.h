@@ -6,6 +6,11 @@
 // Only compiled into the build when ZEN_HAS_D3D12 is defined.
 namespace zen::d3d12 {
 
+// The D3D12SDKVersion this executable exports: non-zero pins the loader to the
+// Agility redist staged beside the binaries, 0 keeps the inbox runtime. Reported in
+// AdapterInfo::agility_sdk_version so a log says which runtime a run actually used.
+unsigned agility_version() noexcept;
+
 struct AdapterInfo {
     char name[128]{};
     std::uint64_t dedicated_vram{};

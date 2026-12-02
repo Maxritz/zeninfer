@@ -815,7 +815,147 @@ void DenseTransformerRuntime::Hadamard::transform(float* x,std::size_t width,std
 void DenseTransformerRuntime::Hadamard::unrotate(float* x,std::size_t width,std::vector<float>& scratch)const{
     (void)x;(void)width;(void)scratch;
 }
+// ---- Expert streaming (ZEN_EXPERT_CACHE) -------------------------------------
+//
+// The ring is addressed by (layer, expert) and each slot holds that expert's gate,
+// up and down rows laid out contiguously - exactly the three slices the decode
+// matvecs would otherwise read straight out of the mmap. The layout is re-derived
+// per layer and checked against the size the ring was built for, so a model whose
+// layers disagree (or a dense block in a hybrid model) falls back to mmap reads
+// instead of misreading the slot.
+// A ring slot is the one buffer in this runtime whose bytes change while its
+// address stays put, and quant::gemv hands K-quant matrices to the D3D12 backend,
+// which caches each weight tensor's upload by host address (see the destructor's
+// release_q8_0_weights loop). Without dropping those copies a refilled slot keeps
+// serving the previous expert's blocks: the logits drift from the second token of
+// any run whose working set exceeds the ring, and every host-side comparison says
+// the bytes are right, because they are. release_kquant_weights forwards to the
+// same map, so one call per pointer covers both keying schemes.
+static void expert_drop_device_copies(std::uint8_t* gate,std::uint8_t* up,std::uint8_t* down){
+#if defined(ZEN_HAS_D3D12)
+    for(std::uint8_t* p : {gate,up,down}) zen::d3d12::release_q8_0_weights(p);
+#else
+    (void)gate;(void)up;(void)down;
+#endif
+}
+bool DenseTransformerRuntime::expert_layout(const Tensor& g,const Tensor& u,const Tensor& d,
+        std::size_t width,std::size_t* rbg,std::size_t* rbu,std::size_t* rbd,std::size_t* total)const{
+    const std::size_t E=config_.embedding;
+    if(!E||!width||!g.format||!u.format||!d.format||!g.raw||!u.raw||!d.raw)return false;
+    const std::size_t bg=quant::row_bytes(*g.format,E),bu=quant::row_bytes(*u.format,E),bd=quant::row_bytes(*d.format,width);
+    if(!bg||!bu||!bd)return false;
+    *rbg=bg;*rbu=bu;*rbd=bd;
+    *total=width*bg+width*bu+E*bd;
+    return true;
+}
+DenseTransformerRuntime::ExpertSlot DenseTransformerRuntime::expert_slot(std::uint32_t layer,
+        std::uint32_t expert,std::size_t width,const Tensor& g,const Tensor& u,const Tensor& d)const{
+    ExpertSlot view;
+    if(!expert_cache_)return view;
+    std::size_t rbg=0,rbu=0,rbd=0,total=0;
+    if(!expert_layout(g,u,d,width,&rbg,&rbu,&rbd,&total)||total!=expert_slot_bytes_)return view;
+    const std::size_t E=config_.embedding;
+    const auto* gs=g.raw+std::size_t(expert)*width*rbg;
+    const auto* us=u.raw+std::size_t(expert)*width*rbu;
+    const auto* ds=d.raw+std::size_t(expert)*E*rbd;
+    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width](std::uint8_t* dst){
+        expert_drop_device_copies(dst,dst+width*rbg,dst+width*rbg+width*rbu);
+        std::memcpy(dst,gs,width*rbg);
+        std::memcpy(dst+width*rbg,us,width*rbu);
+        std::memcpy(dst+width*rbg+width*rbu,ds,E*rbd);
+    };
+    view.lease=expert_cache_->acquire({layer,expert},fill,1.0);
+    if(!view.lease.valid())return view;
+    const std::uint8_t* base=view.lease.data();
+    view.gate=base;
+    view.up=base+width*rbg;
+    view.down=base+width*rbg+width*rbu;
+    return view;
+}
+void DenseTransformerRuntime::expert_prefetch(std::uint32_t layer,std::uint32_t expert,
+        std::size_t width,const Tensor& g,const Tensor& u,const Tensor& d,double score)const{
+    if(!expert_cache_||score<=0.0)return;
+    std::size_t rbg=0,rbu=0,rbd=0,total=0;
+    if(!expert_layout(g,u,d,width,&rbg,&rbu,&rbd,&total)||total!=expert_slot_bytes_)return;
+    const std::size_t E=config_.embedding;
+    const auto* gs=g.raw+std::size_t(expert)*width*rbg;
+    const auto* us=u.raw+std::size_t(expert)*width*rbu;
+    const auto* ds=d.raw+std::size_t(expert)*E*rbd;
+    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width](std::uint8_t* dst){
+        expert_drop_device_copies(dst,dst+width*rbg,dst+width*rbg+width*rbu);
+        std::memcpy(dst,gs,width*rbg);
+        std::memcpy(dst+width*rbg,us,width*rbu);
+        std::memcpy(dst+width*rbg+width*rbu,ds,E*rbd);
+    };
+    expert_cache_->prefetch({layer,expert},fill,score);
+}
+void DenseTransformerRuntime::configure_expert_cache(){
+    expert_cache_.reset();
+    expert_predictor_.reset();
+    expert_slot_bytes_=0;
+    const char* env=std::getenv("ZEN_EXPERT_CACHE");
+    if(!env||!*env||env[0]=='0')return;
+    if(config_.moe_expert_count==0||config_.layers==0)return;
+    // Size from the first layer that actually carries routed experts: hybrid models
+    // mix dense and MoE blocks, and only the MoE ones go through the ring.
+    const Tensor* g=nullptr;const Tensor* u=nullptr;const Tensor* d=nullptr;
+    for(std::uint32_t l=0;l<config_.layers;++l){
+        const std::string p="blk."+std::to_string(l)+".";
+        const Tensor* g1=tensor(p+"ffn_gate_exps.weight");
+        const Tensor* u1=tensor(p+"ffn_up_exps.weight");
+        const Tensor* d1=tensor(p+"ffn_down_exps.weight");
+        if(g1&&u1&&d1&&g1->raw&&u1->raw&&d1->raw&&g1->format&&u1->format&&d1->format){g=g1;u=u1;d=d1;break;}
+    }
+    if(!g||!d)return;
+    const std::size_t E=config_.embedding,NE=config_.moe_expert_count;
+    if(!E||!NE||d->elements<E*NE)return;
+    const std::size_t width=d->elements/(E*NE);   // one expert's ffn width
+    std::size_t rbg=0,rbu=0,rbd=0,total=0;
+    if(!expert_layout(*g,*u,*d,width,&rbg,&rbu,&rbd,&total)||!total)return;
+    expert_slot_bytes_=total;
+
+    const std::size_t total_experts=std::size_t(config_.layers)*NE;
+    std::size_t slots=0;
+    if(const char* n=std::getenv("ZEN_EXPERT_CACHE_SLOTS");n&&*n)slots=std::strtoull(n,nullptr,10);
+    if(!slots){
+        // 10% of the expert bytes, llama.cpp's default, overridable in MiB. Never
+        // more slots than there are experts to put in them.
+        std::size_t mib=total_experts*total/(1024*1024)/10;
+        if(const char* m=std::getenv("ZEN_EXPERT_CACHE_MIB");m&&*m)mib=std::strtoull(m,nullptr,10);
+        slots=(mib*1024*1024)/total;
+    }
+    slots=std::min<std::size_t>(std::max<std::size_t>(slots,4),total_experts);
+
+    zen::expert::Config cfg;
+    cfg.slots=slots;
+    cfg.slot_bytes=total;
+    cfg.prefetch_slots=std::max<std::size_t>(2,slots/4);
+    // At most this many slot copies per token: the budget is what stops the
+    // prefetcher from competing with the compute it exists to hide.
+    cfg.bytes_budget_per_token=total*16;
+    cfg.admit_gain=1.5;   // Strata's --adapt-min-gain default
+    cfg.threaded=!(std::getenv("ZEN_EXPERT_CACHE_INLINE")&&std::getenv("ZEN_EXPERT_CACHE_INLINE")[0]=='1');
+    auto cache=std::make_unique<zen::expert::Cache>();
+    if(!cache->configure(cfg))return;
+    expert_cache_=std::move(cache);
+
+    zen::expert::Predictor::Config pc;
+    pc.layers=config_.layers;
+    pc.experts=NE;
+    pc.used=std::max<std::uint32_t>(1,config_.moe_used_count);
+    auto pred=std::make_unique<zen::expert::Predictor>();
+    pred->configure(pc);
+    expert_predictor_=std::move(pred);
+
+    if(std::getenv("ZEN_EXPERT_CACHE_VERBOSE")){
+        std::fprintf(stderr,"[expert-cache] slots=%zu slot_bytes=%zu (%.2f MiB) experts=%zu layers=%zu threaded=%d\n",
+                     slots,total,double(slots*total)/(1024.0*1024.0),total_experts,std::size_t(config_.layers),cfg.threaded?1:0);
+    }
+}
 DenseTransformerRuntime::~DenseTransformerRuntime() {
+    // Gated internally on ZEN_EXPERT_CACHE_STATS, so an unconfigured or untraced
+    // run prints nothing.
+    if(expert_cache_)expert_cache_->report("expert-cache");
 #if defined(ZEN_HAS_D3D12)
     for (const auto& entry : tensors_) {
         const auto& t=entry.second;
@@ -1775,6 +1915,9 @@ bool DenseTransformerRuntime::load(const std::filesystem::path& path,std::string
             register_repack(p+"ffn_down.weight",config_.embedding,config_.ffn);
         }
     }
+    // Expert streaming is sized from the shapes that just loaded; a no-op unless
+    // ZEN_EXPERT_CACHE is set and the model routes to experts.
+    configure_expert_cache();
     loaded_=true;if(error)error->clear();
     return true;
 }
@@ -3910,6 +4053,8 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
         std::vector<float>& logits,std::vector<std::vector<float>>* nem_conv,std::vector<std::vector<float>>* nem_state)const{
     const auto E=config_.embedding,H=config_.heads,KH=config_.kv_heads,D=config_.head_dim,F=config_.ffn;
     if(token>=config_.vocab||pos>=config_.context){std::fprintf(stderr,"[dbg] forward retfalse 3912\n",3912);return false;}
+    // One decode step is one budget window for the expert prefetcher.
+    if(expert_cache_)expert_cache_->begin_token();
     // Stage timing, opt-in via ZEN_D3D12_STAGE=1. Printed as a cumulative
     // average so the cost of each phase is attributable instead of inferred
     // from the gap between wall clock and the GPU fence.
@@ -4684,6 +4829,16 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 std::vector<std::uint32_t> idx(EN);
                 std::iota(idx.begin(),idx.end(),0u);
                 std::partial_sort(idx.begin(),idx.begin()+EK,idx.end(),[&](std::uint32_t a,std::uint32_t b){return rlogits[a]>rlogits[b];});
+                // Expert streaming: record this routing decision, then start copying
+                // the experts this layer is expected to want on the next token. The
+                // forecast is the echo of this token's picks plus the decayed heat, and
+                // the copies are what the ring serves without touching the mmap.
+                if(expert_cache_&&expert_predictor_){
+                    expert_predictor_->observe(l,idx.data(),EK);
+                    std::uint32_t fc[32]={};
+                    const std::size_t want=expert_predictor_->forecast(l,fc,std::min<std::size_t>(EK*2,32));
+                    for(std::size_t i=0;i<want;++i)expert_prefetch(l,fc[i],EF,*ge,*ue,*de,expert_predictor_->score(l,fc[i]));
+                }
                 double wsum=0.0;for(std::size_t i=0;i<EK;++i)wsum+=rlogits[idx[i]];
                 if(!(wsum>0.0)){std::fprintf(stderr,"[dbg] forward retfalse 4688\n",4688);return false;}
                 std::fill(tmp.begin(),tmp.end(),0.0f);
@@ -4691,11 +4846,21 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                     const std::uint32_t e=idx[i];
                     const float w=float(rlogits[e]/wsum)*((config_.deepseek_variant||config_.k2_variant)?config_.moe_w_scale:1.0f);
                     Tensor sg=*ge,su=*ue,sd=*de;
-                    const auto rbg=quant::row_bytes(*ge->format,E),rbu=quant::row_bytes(*ue->format,E),rbd=quant::row_bytes(*de->format,EF);
-                    if(!rbg||!rbu||!rbd){std::fprintf(stderr,"[dbg] forward retfalse 4695\n",4695);return false;}
-                    sg.raw=ge->raw+std::size_t(e)*EF*rbg;
-                    su.raw=ue->raw+std::size_t(e)*EF*rbu;
-                    sd.raw=de->raw+std::size_t(e)*(E*rbd);
+                    // Resident copy if the ring has it (or can fill it now), else the
+                    // mmap slice. Held for the three matvecs, so the slot cannot be
+                    // reused underneath the reads.
+                    ExpertSlot slot=expert_slot(l,e,EF,*ge,*ue,*de);
+                    if(slot.valid()){
+                        sg.raw=slot.gate;
+                        su.raw=slot.up;
+                        sd.raw=slot.down;
+                    }else{
+                        const auto rbg=quant::row_bytes(*ge->format,E),rbu=quant::row_bytes(*ue->format,E),rbd=quant::row_bytes(*de->format,EF);
+                        if(!rbg||!rbu||!rbd){std::fprintf(stderr,"[dbg] forward retfalse 4695\n",4695);return false;}
+                        sg.raw=ge->raw+std::size_t(e)*EF*rbg;
+                        su.raw=ue->raw+std::size_t(e)*EF*rbu;
+                        sd.raw=de->raw+std::size_t(e)*(E*rbd);
+                    }
                     std::vector<float> eGate(EF),eUp(EF);
                     if(!tensor_matvec(sg,norm.data(),eGate.data(),EF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4700\n",4700);return false;}
                     if(!tensor_matvec(su,norm.data(),eUp.data(),EF,E)){std::fprintf(stderr,"[dbg] forward retfalse 4701\n",4701);return false;}

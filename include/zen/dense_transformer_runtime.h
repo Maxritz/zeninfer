@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <unordered_map>
+#include "zen/expert_cache.h"
 #include "zen/tokenizer.h"
 #include <cstdint>
 #include <filesystem>
@@ -162,6 +163,14 @@ public:
     std::filesystem::path path_;
     zen::tokenizer::ModelTokenizer tokenizer_;
     bool prefetch_enabled_{false};
+    // Expert streaming for MoE decode (ZEN_EXPERT_CACHE). The ring holds copies of
+    // routed experts' gate/up/down rows so the next token's routing can be loaded
+    // ahead of the matvecs and a working set larger than RAM stays under our own
+    // eviction policy instead of the OS page cache's. Empty for dense models or
+    // when the switch is off, which leaves the decode path on raw mmap pointers.
+    std::unique_ptr<zen::expert::Cache> expert_cache_;
+    std::unique_ptr<zen::expert::Predictor> expert_predictor_;
+    std::size_t expert_slot_bytes_{};
     
     // Member functions
     const Tensor* tensor(const std::string& n) const noexcept;
@@ -181,6 +190,28 @@ public:
     bool gemma_moe_forward(const std::string& prefix, const float* attn_out,
                            float* x, std::size_t T) const;
     void prefetch_layer(std::uint32_t layer) const noexcept;
+    // Size and start the expert cache from the model's MoE shapes; a no-op unless
+    // ZEN_EXPERT_CACHE is set and the model has routed experts.
+    void configure_expert_cache();
+    // Row byte counts and the total copy size of one expert (gate|up|down).
+    // `width` is the expert hidden size (moe_ffn) and `E` the model width.
+    bool expert_layout(const Tensor& g, const Tensor& u, const Tensor& d, std::size_t width,
+                       std::size_t* rbg, std::size_t* rbu, std::size_t* rbd,
+                       std::size_t* total) const;
+    // A pinned ring slot for one expert, with pointers to its gate/up/down copies.
+    // Invalid when the cache is off or the layer's shape differs from the one the
+    // ring was sized for; the caller then reads the expert from the mmap.
+    struct ExpertSlot {
+        zen::expert::Lease lease;
+        const std::uint8_t* gate{};
+        const std::uint8_t* up{};
+        const std::uint8_t* down{};
+        bool valid() const noexcept { return gate != nullptr; }
+    };
+    ExpertSlot expert_slot(std::uint32_t layer, std::uint32_t expert, std::size_t width,
+                           const Tensor& g, const Tensor& u, const Tensor& d) const;
+    void expert_prefetch(std::uint32_t layer, std::uint32_t expert, std::size_t width,
+                         const Tensor& g, const Tensor& u, const Tensor& d, double score) const;
     void hadamard_transform_input(float* x, std::size_t width, std::vector<float>& scratch) const;
     void hadamard_unrotate(float* x, std::size_t width, std::vector<float>& scratch) const;
 };

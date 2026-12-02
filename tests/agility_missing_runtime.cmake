@@ -32,6 +32,24 @@ execute_process(COMMAND "${dir}/${exe_name}"
 
 set(text "${out}\n${err}")
 
+# Which runtime this executable asks for. 0 is the inbox runtime, where no
+# redistributable is shipped and none is needed: copying the executable alone is then
+# the *supported* layout, not a packaging fault. The test still runs the staged
+# positive control below, but the absent-runtime assertion only applies to a build that
+# pins an Agility redist (D3D12SDKVersion != 0).
+string(REGEX MATCH "agility=([0-9]+)" _match "${text}")
+set(agility "${CMAKE_MATCH_1}")
+if("${agility}" STREQUAL "0")
+    if(NOT "${rc}" STREQUAL "0")
+        message(FATAL_ERROR "inbox-runtime build failed to initialise without a redist (rc=${rc}):\n${text}")
+    endif()
+    if(text MATCHES "D3D12 BACKEND UNAVAILABLE")
+        message(FATAL_ERROR "inbox-runtime build reported UNAVAILABLE:\n${text}")
+    endif()
+    message(STATUS "SKIP: D3D12SDKVersion=0 (inbox runtime), no redist is shipped to be missing")
+    cmake_language(EXIT 77)
+endif()
+
 # 1 is the probe's "backend could not initialise". Any other code - a crash, a missing
 # binary - is a different failure and must not satisfy the test.
 if(NOT "${rc}" STREQUAL "1")
