@@ -588,6 +588,12 @@ void release_kquant_weights(const std::uint8_t* weights) noexcept {
     release_q8_0_weights(weights);
 }
 
+bool has_weight_upload(const std::uint8_t* weights) noexcept {
+    auto& s = impl::state();
+    std::lock_guard<std::mutex> lock(s.mu);
+    return s.weights.find(weights) != s.weights.end();
+}
+
 bool gemv_q8_0(const std::uint8_t* weights, const float* x, float* y, std::size_t rows,
                std::size_t columns) noexcept {
     return gemm_q8_0(weights, x, y, 1, rows, columns);

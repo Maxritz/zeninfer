@@ -838,6 +838,74 @@ static void expert_drop_device_copies(std::uint8_t* gate,std::uint8_t* up,std::u
     (void)gate;(void)up;(void)down;
 #endif
 }
+// ZEN_EXPERT_CACHE_VERIFY=1 re-checks each fill instead of trusting it: the copied
+// bytes against the mmap they came from, and the backend's upload table against the
+// slot addresses. The second check is the one that matters for the aliasing bug
+// above, because the host bytes are correct even while the device serves the
+// previous expert - a host-only comparison passes in exactly the case worth
+// catching. Any disagreement aborts with the layer, expert and offset, so the
+// switch turns a silent logit drift into a crash at the fill that caused it.
+// It costs one extra pass over the slot (a few MiB) per fill, so it is off unless
+// asked for; the pinned lease already guarantees the bytes cannot change between
+// the check and the matvecs that read them. The alias only appears once a slot is
+// reused, so a ring that holds every expert in the model (slots >= layers*experts,
+// e.g. ZEN_EXPERT_CACHE_SLOTS=24 on a 12-layer 2-expert model) never refills an
+// address and never trips this: run it with the default ring to cover that path.
+static bool expert_verify_enabled(){
+    static const bool enabled=[](){const char* e=std::getenv("ZEN_EXPERT_CACHE_VERIFY");return e&&e[0]&&e[0]!='0';}();
+    return enabled;
+}
+static void expert_verify_fail(const char* what,std::uint32_t layer,std::uint32_t expert){
+    std::fprintf(stderr,"[expert-cache] FATAL verify layer=%u expert=%u: %s\n",layer,expert,what);
+    std::fflush(stderr);
+    std::abort();
+}
+static void expert_verify_copy(const std::uint8_t* dst,const std::uint8_t* src,std::size_t bytes,
+                               const char* part,std::uint32_t layer,std::uint32_t expert){
+    if(std::memcmp(dst,src,bytes)==0)return;
+    std::size_t off=0;
+    while(off<bytes&&dst[off]==src[off])++off;
+    char what[192];
+    std::snprintf(what,sizeof(what),
+                  "%s copy differs from the mmap at byte %zu of %zu (slot=0x%zx source=0x%zx)",
+                  part,off,bytes,reinterpret_cast<std::size_t>(dst)+off,
+                  reinterpret_cast<std::size_t>(src)+off);
+    expert_verify_fail(what,layer,expert);
+}
+static void expert_verify_no_device_copy(const std::uint8_t* p,std::size_t bytes,const char* part,
+                                         std::uint32_t layer,std::uint32_t expert){
+#if defined(ZEN_HAS_D3D12)
+    if(!zen::d3d12::has_weight_upload(p))return;
+    char what[192];
+    std::snprintf(what,sizeof(what),
+                  "stale device upload still keyed at 0x%zx (%s, %zu bytes) after the refill; "
+                  "the GPU will read the previous expert",
+                  reinterpret_cast<std::size_t>(p),part,bytes);
+    expert_verify_fail(what,layer,expert);
+#else
+    (void)p;(void)bytes;(void)part;(void)layer;(void)expert;
+#endif
+}
+// One place for what a fill has to do: invalidate the device copies keyed by the slot
+// addresses, copy gate|up|down from the mmap, then (under the switch) prove both
+// halves happened.
+static void expert_fill_slot(std::uint8_t* dst,const std::uint8_t* gs,const std::uint8_t* us,
+                             const std::uint8_t* ds,std::size_t gb,std::size_t ub,std::size_t db,
+                             std::uint32_t layer,std::uint32_t expert){
+    std::uint8_t* up=dst+gb;
+    std::uint8_t* down=up+ub;
+    expert_drop_device_copies(dst,up,down);
+    std::memcpy(dst,gs,gb);
+    std::memcpy(up,us,ub);
+    std::memcpy(down,ds,db);
+    if(!expert_verify_enabled())return;
+    expert_verify_copy(dst,gs,gb,"gate",layer,expert);
+    expert_verify_copy(up,us,ub,"up",layer,expert);
+    expert_verify_copy(down,ds,db,"down",layer,expert);
+    expert_verify_no_device_copy(dst,gb,"device-gate",layer,expert);
+    expert_verify_no_device_copy(up,ub,"device-up",layer,expert);
+    expert_verify_no_device_copy(down,db,"device-down",layer,expert);
+}
 bool DenseTransformerRuntime::expert_layout(const Tensor& g,const Tensor& u,const Tensor& d,
         std::size_t width,std::size_t* rbg,std::size_t* rbu,std::size_t* rbd,std::size_t* total)const{
     const std::size_t E=config_.embedding;
@@ -858,11 +926,8 @@ DenseTransformerRuntime::ExpertSlot DenseTransformerRuntime::expert_slot(std::ui
     const auto* gs=g.raw+std::size_t(expert)*width*rbg;
     const auto* us=u.raw+std::size_t(expert)*width*rbu;
     const auto* ds=d.raw+std::size_t(expert)*E*rbd;
-    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width](std::uint8_t* dst){
-        expert_drop_device_copies(dst,dst+width*rbg,dst+width*rbg+width*rbu);
-        std::memcpy(dst,gs,width*rbg);
-        std::memcpy(dst+width*rbg,us,width*rbu);
-        std::memcpy(dst+width*rbg+width*rbu,ds,E*rbd);
+    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width,layer,expert](std::uint8_t* dst){
+        expert_fill_slot(dst,gs,us,ds,width*rbg,width*rbu,E*rbd,layer,expert);
     };
     view.lease=expert_cache_->acquire({layer,expert},fill,1.0);
     if(!view.lease.valid())return view;
@@ -881,11 +946,8 @@ void DenseTransformerRuntime::expert_prefetch(std::uint32_t layer,std::uint32_t 
     const auto* gs=g.raw+std::size_t(expert)*width*rbg;
     const auto* us=u.raw+std::size_t(expert)*width*rbu;
     const auto* ds=d.raw+std::size_t(expert)*E*rbd;
-    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width](std::uint8_t* dst){
-        expert_drop_device_copies(dst,dst+width*rbg,dst+width*rbg+width*rbu);
-        std::memcpy(dst,gs,width*rbg);
-        std::memcpy(dst+width*rbg,us,width*rbu);
-        std::memcpy(dst+width*rbg+width*rbu,ds,E*rbd);
+    zen::expert::Fill fill=[gs,us,ds,rbg,rbu,rbd,E,width,layer,expert](std::uint8_t* dst){
+        expert_fill_slot(dst,gs,us,ds,width*rbg,width*rbu,E*rbd,layer,expert);
     };
     expert_cache_->prefetch({layer,expert},fill,score);
 }

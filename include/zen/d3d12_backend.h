@@ -119,6 +119,12 @@ bool gemm_kquant(const std::uint8_t* weights, const float* input, float* output,
                  bool q5) noexcept;
 // Call before freeing or reusing a K-quant weight address.
 void release_kquant_weights(const std::uint8_t* weights) noexcept;
+// True while a device-side copy is still keyed by this host address. The key is the
+// pointer alone, so a buffer whose bytes changed in place keeps a stale copy; a
+// caller that reuses an address (the expert ring's slots) can drop the copy and then
+// assert it is gone, which is the only host-visible evidence that the GPU will not
+// read the previous contents.
+bool has_weight_upload(const std::uint8_t* weights) noexcept;
 
 bool gemv_q8_0(const std::uint8_t* weights, const float* x, float* y,
                std::size_t rows, std::size_t columns) noexcept;
