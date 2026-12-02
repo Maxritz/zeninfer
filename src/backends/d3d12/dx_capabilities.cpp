@@ -180,11 +180,22 @@ bool probe_directstorage() {
     if (!get_factory) return false;
     // Deliberately not freed: the runtime is used again by dstorage_loader.cpp, and
     // a released-but-still-imported module cannot be loaded a second time.
+    // Measured with this machine's staged 1.4.0-preview1 core (its DStorageSDKVersion
+    // export is 400): the core loads, but every DStorageGetFactory call - including a
+    // direct DStorageGetFactoryCore with this header's IDStorageFactory IID, from a
+    // binary that exports DStorageSDKVersion itself - returns E_NOINTERFACE. The core
+    // checks AllowDevelopmentWithoutDevLicense (Developer Mode) under HKLM's
+    // AppModelUnlock/Appx before it looks at the IID at all, and that value is unset
+    // here, so the call fails on a developer-mode machine regardless of the request.
+    // DirectStorage is then reported unavailable because it is, not because the probe
+    // is wrong; the hr below says which of the two happened.
     Microsoft::WRL::ComPtr<IDStorageFactory> factory;
     const HRESULT hr = get_factory(IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr) && factory) return true;
     if (std::getenv("ZEN_DEBUG_CAPS"))
-        std::fprintf(stderr, "[caps] DStorageGetFactory hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        std::fprintf(stderr, "[caps] DStorageGetFactory hr=0x%08lx core=%s\n",
+                     static_cast<unsigned long>(hr),
+                     loaded_module_path("dstoragecore.dll").c_str());
     return false;
 #else
     return false;
@@ -491,9 +502,10 @@ void print_report(std::FILE* out) noexcept {
     // Where each external runtime was actually loaded from. The staged copies beside
     // the exe win over any system installation, and a run that silently picked up a
     // different build is the first thing to rule out when a device or read fails.
-    std::fprintf(out, "  runtimes         : D3D12Core=%s dstorage=%s agility=%u\n",
+    std::fprintf(out, "  runtimes         : D3D12Core=%s dstorage=%s dstoragecore=%s agility=%u\n",
                  loaded_module_path("D3D12Core.dll").c_str(),
-                 loaded_module_path("dstorage.dll").c_str(), c.agility_sdk_version);
+                 loaded_module_path("dstorage.dll").c_str(),
+                 loaded_module_path("dstoragecore.dll").c_str(), c.agility_sdk_version);
     std::fprintf(out, "  NPU              : %s\n", c.npu ? c.npu_name : "none");
     std::fprintf(out, "  decision         : %s\n", c.notes);
     std::fflush(out);
