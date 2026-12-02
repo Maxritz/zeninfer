@@ -977,16 +977,69 @@ void DenseTransformerRuntime::configure_expert_cache(){
     expert_slot_bytes_=total;
 
     const std::size_t total_experts=std::size_t(config_.layers)*NE;
+    const std::size_t expert_bytes=total_experts*total;
+    // One token touches this many experts, so a ring smaller than one working set
+    // cannot carry anything from one token to the next. Measured on
+    // Qwen3-30B-A3B (48 layers x top-8 = 384 slots, 640 MiB): a 157-slot ring
+    // ran at a 0.3% hit rate and copied 10,186 MB for 16 tokens, against an
+    // mmap path that copies nothing. Below this floor the cache is worse than
+    // not having one, which is the only reason the floor is a size and not a
+    // warning.
+    const std::size_t working_set=std::size_t(config_.layers)*
+        std::max<std::size_t>(1,std::size_t(config_.moe_used_count));
     std::size_t slots=0;
-    if(const char* n=std::getenv("ZEN_EXPERT_CACHE_SLOTS");n&&*n)slots=std::strtoull(n,nullptr,10);
+    const char* slots_env=std::getenv("ZEN_EXPERT_CACHE_SLOTS");
+    const bool explicit_slots=slots_env&&slots_env[0]!=0;
+    if(explicit_slots)slots=std::strtoull(slots_env,nullptr,10);
     if(!slots){
         // 10% of the expert bytes, llama.cpp's default, overridable in MiB. Never
         // more slots than there are experts to put in them.
-        std::size_t mib=total_experts*total/(1024*1024)/10;
+        std::size_t mib=expert_bytes/(1024*1024)/10;
         if(const char* m=std::getenv("ZEN_EXPERT_CACHE_MIB");m&&*m)mib=std::strtoull(m,nullptr,10);
         slots=(mib*1024*1024)/total;
+        // At least one token's working set: the budget above is a flat 10% of
+        // the expert bytes, and measured on Qwen3-30B it lands inside the ring
+        // that never retained anything once the model has more layers x top-k
+        // than that 10% covers.
+        slots=std::max<std::size_t>(slots,working_set);
+        // And no further than the point where the hit rate stops rising. On the
+        // same model: 78.6% at 1.6x the working set (1.0 GiB), 84.3% at 3.3x
+        // (2.0 GiB), unchanged at 6.5x (4.0 GiB) while allocating 4 GiB that
+        // then competed with the mmap; 3x is the upper end that still bought
+        // hit rate. This is a measured stand-in, not a bound.
+        slots=std::min<std::size_t>(slots,working_set*3);
     }
-    slots=std::min<std::size_t>(std::max<std::size_t>(slots,4),total_experts);
+    slots=std::min<std::size_t>(slots,total_experts);
+    if(!slots)return;
+    // A ring that holds every expert is a second copy of bytes the mmap already
+    // serves: it cannot avoid a single read after the first touch, and it still
+    // pays drop + memcpy + re-upload per fill. On Tiny-Moe (24 experts, all of
+    // them resident) 24 slots decode at 35.1 tok/s against 38.0 tok/s with the
+    // cache off, so the honest configuration is no cache.
+    if(slots>=total_experts){
+        if(std::getenv("ZEN_EXPERT_CACHE_VERBOSE"))
+            std::fprintf(stderr,"[expert-cache] off: a %zu-slot ring would hold all %zu "
+                                 "experts, which is a second copy of the mmap (Tiny-Moe "
+                                 "measured 35.1 tok/s at 24 slots against 38.0 off)\n",
+                         slots,total_experts);
+        return;
+    }
+    // The same argument for a model whose experts fit comfortably in RAM: the
+    // pages stay resident, so the ring copies without saving a read. Measured on
+    // Tiny-Moe, 72 MB of experts on a 19 GB machine. An eighth of what the
+    // governor reports as available is the conservative stand-in: past that we
+    // can no longer assume the mmap is resident. Explicit slots override it,
+    // because an explicit size is a measurement someone asked for.
+    if(!explicit_slots&&expert_bytes<=zen::ResourceGovernor().snapshot().available_ram_bytes/8){
+        if(std::getenv("ZEN_EXPERT_CACHE_VERBOSE"))
+            std::fprintf(stderr,"[expert-cache] off: %zu MiB of experts fits in the page cache "
+                                 "(%zu MiB available), so the ring would copy bytes the mmap "
+                                 "already serves; set ZEN_EXPERT_CACHE_SLOTS to force it\n",
+                         expert_bytes/(1024*1024),
+                         zen::ResourceGovernor().snapshot().available_ram_bytes/(1024*1024));
+        return;
+    }
+    slots=std::max<std::size_t>(slots,4);
 
     zen::expert::Config cfg;
     cfg.slots=slots;
