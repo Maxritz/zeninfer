@@ -1,5 +1,7 @@
 #include "zen/turbo_kv.h"
+#include "zen/quant.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -46,15 +48,83 @@ void hadamard(float* v, std::size_t d) noexcept {
     }
 }
 
-std::size_t payload_bytes(std::size_t d) noexcept {
-    return (d + 7) / 8 * 3;
+// 32 values per block: the unit the scale is shared by. A power of two so the
+// block index is a shift, and wide enough that a block scale costs 2 bytes per
+// 32 values (6% of the 3-bit payload) rather than 2 per 16.
+constexpr std::size_t kBlock = 32;
+
+// Code bytes of a block holding `n` values at `bits` per value (the last block
+// of a width that is not a multiple of 32).
+std::size_t block_code_bytes(std::size_t n, int bits) noexcept {
+    return (n * std::size_t(bits) + 7) / 8;
+}
+
+const float* centroid_table(int bits) noexcept {
+    return bits == kTurboBitsValue ? kTurboCentroidValue : kTurboCentroid;
+}
+
+const float* boundary_table(int bits) noexcept {
+    return bits == kTurboBitsValue ? kTurboBoundaryValue : kTurboBoundary;
+}
+
+int level_count(int bits) noexcept { return 1 << bits; }
+
+// Standard normal density, only ever evaluated at the codebook's boundaries.
+double normal_pdf(double x) noexcept { return std::exp(-0.5 * x * x) * 0.3989422804014327; }
+
+// E[centroid(x) * x] for x ~ N(0, 1), which is the factor every reconstructed
+// coordinate is multiplied by. Each cell contributes centroid_k times the
+// cell's first moment, and the first moment of a normal over [a, b] is
+// pdf(a) - pdf(b).
+double shrinkage(int bits) noexcept {
+    const float* c = centroid_table(bits);
+    const float* b = boundary_table(bits);
+    const int levels = level_count(bits);
+    double mass = 0.0;
+    for (int i = 0; i < levels; ++i) {
+        // The outer cells are open-ended and the normal's density vanishes at
+        // +-infinity, so only the finite boundary contributes a moment there.
+        const double m_lo = i == 0 ? 0.0 : normal_pdf(static_cast<double>(b[i - 1]));
+        const double m_hi = i + 1 == levels ? 0.0 : normal_pdf(static_cast<double>(b[i]));
+        mass += static_cast<double>(c[i]) * (m_lo - m_hi);
+    }
+    return mass;
+}
+
+std::uint16_t to_f16(float v) noexcept {
+    std::uint16_t h = 0;
+    zen::quant::encode_fp16(&v, &h, 1);
+    return h;
+}
+
+float from_f16(std::uint16_t h) noexcept {
+    float v = 0.0f;
+    zen::quant::decode_fp16(&h, &v, 1);
+    return v;
 }
 
 }  // namespace
 
-std::size_t code_bytes(std::size_t d) noexcept { return payload_bytes(d); }
+float score_gain(int bits) noexcept {
+    const double rho = shrinkage(bits);
+    return rho > 0.0 ? static_cast<float>(1.0 / rho) : 1.0f;
+}
 
-std::size_t row_bytes(std::size_t d) noexcept { return payload_bytes(d) + sizeof(float); }
+std::size_t block_count(std::size_t d) noexcept { return (d + kBlock - 1) / kBlock; }
+
+std::size_t code_bytes(std::size_t d, int bits) noexcept {
+    std::size_t total = 0;
+    for (std::size_t o = 0; o < d; o += kBlock)
+        total += block_code_bytes(std::min(kBlock, d - o), bits);
+    return total;
+}
+
+std::size_t row_bytes(std::size_t d, int bits) noexcept {
+    std::size_t total = 0;
+    for (std::size_t o = 0; o < d; o += kBlock)
+        total += sizeof(std::uint16_t) + block_code_bytes(std::min(kBlock, d - o), bits);
+    return total;
+}
 
 std::uint32_t seed(std::uint32_t layer, std::uint32_t head) noexcept {
     std::uint64_t s = kSeedBase;
@@ -90,85 +160,119 @@ void unrotate(const float* y, float* x, std::size_t d, std::uint32_t seed,
     }
 }
 
-float row_scale(const std::uint8_t* row, std::size_t d) noexcept {
-    float s = 0.0f;
-    std::memcpy(&s, row + payload_bytes(d), sizeof(float));
-    return s;
+float block_scale(const std::uint8_t* row, std::size_t d, std::size_t block,
+                  int bits) noexcept {
+    std::size_t off = 0;
+    for (std::size_t b = 0; b < block && off < row_bytes(d, bits); ++b) {
+        const std::size_t o = b * kBlock;
+        if (o >= d) break;
+        off += sizeof(std::uint16_t) + block_code_bytes(std::min(kBlock, d - o), bits);
+    }
+    std::uint16_t h = 0;
+    std::memcpy(&h, row + off, sizeof(h));
+    return from_f16(h);
 }
 
-int nearest(float value) noexcept {
-    // Eight levels are a handful of compares; a binary search over seven
-    // boundaries would branch just as unpredictably and not be faster.
+int nearest(float value, int bits) noexcept {
+    // Eight or sixteen levels are a handful of compares; a binary search would
+    // branch just as unpredictably and not be faster.
+    const float* boundary = boundary_table(bits);
+    const int levels = level_count(bits);
     int idx = 0;
-    while (idx < kTurboLevels - 1 && value > kTurboBoundary[idx]) ++idx;
+    while (idx < levels - 1 && value > boundary[idx]) ++idx;
     return idx;
 }
 
 void pack_row(const float* x, std::size_t d, std::uint32_t seed, std::uint8_t* row,
-              float* scratch) noexcept {
+              float* scratch, int bits) noexcept {
     if (d == 0) return;
     float* rot = scratch;
     rotate(x, rot, d, seed, scratch + d);
 
-    // The scale is the standard deviation of a rotated coordinate: after the
-    // rotation every coordinate has the same variance, so one scale per vector is
-    // the whole of the codebook's normalisation.
-    double n2 = 0.0;
-    for (std::size_t j = 0; j < d; ++j) n2 += static_cast<double>(rot[j]) * rot[j];
-    const float sigma = static_cast<float>(std::sqrt(n2 / static_cast<double>(d)));
-    const float inv = sigma > 0.0f ? 1.0f / sigma : 0.0f;
-
-    const std::size_t payload = payload_bytes(d);
-    std::memset(row, 0, payload);
-    std::uint32_t acc = 0;
-    int in_group = 0;
+    // One scale per block, and it is the block's coordinate standard deviation:
+    // the codebook is Lloyd-Max for N(0, 1), so sigma is exactly the scale it
+    // expects. (A max-derived scale would be inflated by E[max|N|]/sigma ~ 2.35
+    // and coarsen every level in the block.)
     std::size_t out = 0;
-    for (std::size_t j = 0; j < d; ++j) {
-        acc |= static_cast<std::uint32_t>(nearest(rot[j] * inv)) << (3 * in_group);
-        if (++in_group == 8) {
-            row[out++] = static_cast<std::uint8_t>(acc & 0xffu);
-            row[out++] = static_cast<std::uint8_t>((acc >> 8) & 0xffu);
-            row[out++] = static_cast<std::uint8_t>((acc >> 16) & 0xffu);
-            acc = 0;
-            in_group = 0;
+    for (std::size_t o = 0; o < d; o += kBlock) {
+        const std::size_t n = std::min(kBlock, d - o);
+        double m2 = 0.0;
+        for (std::size_t i = 0; i < n; ++i) m2 += static_cast<double>(rot[o + i]) * rot[o + i];
+        const float sigma = static_cast<float>(std::sqrt(m2 / static_cast<double>(n)));
+        const float inv = sigma > 0.0f ? 1.0f / sigma : 0.0f;
+        const std::uint16_t sh = to_f16(sigma);
+        std::memcpy(row + out, &sh, sizeof(sh));
+        out += sizeof(sh);
+        // Little-endian bit stream: code i of the block starts at bit i*bits,
+        // which is what unpack_row and dot_row read back.
+        std::uint32_t acc = 0;
+        int acc_bits = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            acc |= static_cast<std::uint32_t>(nearest(rot[o + i] * inv, bits)) << acc_bits;
+            acc_bits += bits;
+            while (acc_bits >= 8) {
+                row[out++] = static_cast<std::uint8_t>(acc & 0xffu);
+                acc >>= 8;
+                acc_bits -= 8;
+            }
         }
+        if (acc_bits) row[out++] = static_cast<std::uint8_t>(acc & 0xffu);
     }
-    if (in_group != 0) {
-        row[out++] = static_cast<std::uint8_t>(acc & 0xffu);
-        row[out++] = static_cast<std::uint8_t>((acc >> 8) & 0xffu);
-        row[out++] = static_cast<std::uint8_t>((acc >> 16) & 0xffu);
-    }
-    std::memcpy(row + payload, &sigma, sizeof(float));
 }
 
-void unpack_row(const std::uint8_t* row, std::size_t d, float* y) noexcept {
+void unpack_row(const std::uint8_t* row, std::size_t d, float* y, int bits) noexcept {
     if (d == 0) return;
-    const float sigma = row_scale(row, d);
+    const float* centroid = centroid_table(bits);
+    const std::uint32_t mask = std::uint32_t(level_count(bits)) - 1u;
     std::size_t in = 0;
-    std::size_t j = 0;
-    while (j < d) {
-        const std::uint32_t bits = static_cast<std::uint32_t>(row[in]) |
-                                   (static_cast<std::uint32_t>(row[in + 1]) << 8) |
-                                   (static_cast<std::uint32_t>(row[in + 2]) << 16);
-        in += 3;
-        for (int b = 0; b < 8 && j < d; ++b, ++j)
-            y[j] = sigma * kTurboCentroid[(bits >> (3 * b)) & 7u];
+    for (std::size_t o = 0; o < d; o += kBlock) {
+        const std::size_t n = std::min(kBlock, d - o);
+        std::uint16_t h = 0;
+        std::memcpy(&h, row + in, sizeof(h));
+        in += sizeof(h);
+        const float sigma = from_f16(h);
+        std::uint32_t acc = 0;
+        int acc_bits = 0;
+        std::size_t next = in;
+        for (std::size_t i = 0; i < n; ++i) {
+            while (acc_bits < bits) {
+                acc |= static_cast<std::uint32_t>(row[next++]) << acc_bits;
+                acc_bits += 8;
+            }
+            y[o + i] = sigma * centroid[acc & mask];
+            acc >>= bits;
+            acc_bits -= bits;
+        }
+        in += block_code_bytes(n, bits);
     }
 }
 
-float dot_row(const float* q_rot, const std::uint8_t* row, std::size_t d) noexcept {
+float dot_row(const float* q_rot, const std::uint8_t* row, std::size_t d,
+              int bits) noexcept {
     if (d == 0) return 0.0f;
-    const float sigma = row_scale(row, d);
+    const float* centroid = centroid_table(bits);
+    const std::uint32_t mask = std::uint32_t(level_count(bits)) - 1u;
     float acc = 0.0f;
     std::size_t in = 0;
-    std::size_t j = 0;
-    while (j < d) {
-        const std::uint32_t bits = static_cast<std::uint32_t>(row[in]) |
-                                   (static_cast<std::uint32_t>(row[in + 1]) << 8) |
-                                   (static_cast<std::uint32_t>(row[in + 2]) << 16);
-        in += 3;
-        for (int b = 0; b < 8 && j < d; ++b, ++j)
-            acc += q_rot[j] * (sigma * kTurboCentroid[(bits >> (3 * b)) & 7u]);
+    for (std::size_t o = 0; o < d; o += kBlock) {
+        const std::size_t n = std::min(kBlock, d - o);
+        std::uint16_t h = 0;
+        std::memcpy(&h, row + in, sizeof(h));
+        in += sizeof(h);
+        const float sigma = from_f16(h);
+        std::uint32_t stream = 0;
+        int acc_bits = 0;
+        std::size_t next = in;
+        for (std::size_t i = 0; i < n; ++i) {
+            while (acc_bits < bits) {
+                stream |= static_cast<std::uint32_t>(row[next++]) << acc_bits;
+                acc_bits += 8;
+            }
+            acc += q_rot[o + i] * (sigma * centroid[stream & mask]);
+            stream >>= bits;
+            acc_bits -= bits;
+        }
+        in += block_code_bytes(n, bits);
     }
     return acc;
 }

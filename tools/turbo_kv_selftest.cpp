@@ -60,28 +60,29 @@ double integrate(double a, double b, bool first_moment) {
     return sum * h / 3.0;
 }
 
-// Lloyd-Max for N(0,1) at 8 levels, the codebook the header stores.
+// Lloyd-Max for N(0,1), solved at whatever width the codebook under test has.
 struct Codebook {
-    double centroid[zen::kv::kTurboLevels]{};
-    double boundary[zen::kv::kTurboLevels - 1]{};
+    double centroid[zen::kv::kTurboLevelsValue]{};
+    double boundary[zen::kv::kTurboLevelsValue - 1]{};
+    int levels{};
 };
 
-Codebook solve_lloyd() {
+Codebook solve_lloyd(int levels) {
     Codebook cb;
+    cb.levels = levels;
     // Uniform initialisation over the bulk of the distribution; the iteration
     // moves the levels to where the density is.
     const double lo = -2.4, hi = 2.4;
-    for (int i = 0; i < zen::kv::kTurboLevels; ++i) {
-        cb.centroid[i] = lo + (hi - lo) * (i + 0.5) / zen::kv::kTurboLevels;
-        if (i + 1 < zen::kv::kTurboLevels) cb.boundary[i] = (i + 1) * (hi - lo) /
-                                                               zen::kv::kTurboLevels + lo;
+    for (int i = 0; i < levels; ++i) {
+        cb.centroid[i] = lo + (hi - lo) * (i + 0.5) / levels;
+        if (i + 1 < levels) cb.boundary[i] = (i + 1) * (hi - lo) / levels + lo;
     }
     constexpr double kFar = 12.0;
     for (int iteration = 0; iteration < 200; ++iteration) {
-        double next[zen::kv::kTurboLevels]{};
-        for (int i = 0; i < zen::kv::kTurboLevels; ++i) {
+        double next[zen::kv::kTurboLevelsValue]{};
+        for (int i = 0; i < levels; ++i) {
             const double a = i == 0 ? -kFar : cb.boundary[i - 1];
-            const double b = i + 1 == zen::kv::kTurboLevels ? kFar : cb.boundary[i];
+            const double b = i + 1 == levels ? kFar : cb.boundary[i];
             const double mass = integrate(a, b, false);
             // An empty cell would divide by zero; keep the old level instead of
             // producing a NaN that would compare equal to nothing and read as
@@ -89,11 +90,11 @@ Codebook solve_lloyd() {
             next[i] = mass > 1e-300 ? integrate(a, b, true) / mass : cb.centroid[i];
         }
         double moved = 0.0;
-        for (int i = 0; i < zen::kv::kTurboLevels; ++i) {
+        for (int i = 0; i < levels; ++i) {
             moved = std::fmax(moved, std::fabs(next[i] - cb.centroid[i]));
             cb.centroid[i] = next[i];
         }
-        for (int i = 0; i + 1 < zen::kv::kTurboLevels; ++i)
+        for (int i = 0; i + 1 < levels; ++i)
             cb.boundary[i] = 0.5 * (cb.centroid[i] + cb.centroid[i + 1]);
         if (moved < 1e-12) break;
     }
@@ -123,30 +124,49 @@ std::vector<float> unit_vector(std::size_t d) {
 }  // namespace
 
 int main() {
-    // 1. The codebook.
+    // 1. Both codebooks: 3 bits for keys, 4 for values.
     {
-        const Codebook solved = solve_lloyd();
+        const Codebook k3 = solve_lloyd(zen::kv::kTurboLevels);
         double max_c = 0.0, max_b = 0.0;
         for (int i = 0; i < zen::kv::kTurboLevels; ++i)
-            max_c = std::fmax(max_c, std::fabs(solved.centroid[i] - zen::kv::kTurboCentroid[i]));
+            max_c = std::fmax(max_c, std::fabs(k3.centroid[i] - zen::kv::kTurboCentroid[i]));
         for (int i = 0; i + 1 < zen::kv::kTurboLevels; ++i)
-            max_b = std::fmax(max_b, std::fabs(solved.boundary[i] - zen::kv::kTurboBoundary[i]));
-        std::printf("codebook: max |centroid - solved| = %.3e, max |boundary - solved| = %.3e\n",
+            max_b = std::fmax(max_b, std::fabs(k3.boundary[i] - zen::kv::kTurboBoundary[i]));
+        std::printf("codebook 3-bit: max |centroid - solved| = %.3e, max |boundary - solved| = %.3e\n",
                     max_c, max_b);
-        check(max_c <= 1e-4, "stored Lloyd-Max centroids do not match the solved codebook");
-        check(max_b <= 1e-4, "stored Lloyd-Max boundaries do not match the solved codebook");
+        check(max_c <= 1e-4, "stored 3-bit centroids do not match the solved codebook");
+        check(max_b <= 1e-4, "stored 3-bit boundaries do not match the solved codebook");
+
+        const Codebook k4 = solve_lloyd(zen::kv::kTurboLevelsValue);
+        double v_c = 0.0, v_b = 0.0;
+        for (int i = 0; i < zen::kv::kTurboLevelsValue; ++i)
+            v_c = std::fmax(v_c, std::fabs(k4.centroid[i] - zen::kv::kTurboCentroidValue[i]));
+        for (int i = 0; i + 1 < zen::kv::kTurboLevelsValue; ++i)
+            v_b = std::fmax(v_b, std::fabs(k4.boundary[i] - zen::kv::kTurboBoundaryValue[i]));
+        std::printf("codebook 4-bit: max |centroid - solved| = %.3e, max |boundary - solved| = %.3e\n",
+                    v_c, v_b);
+        check(v_c <= 1e-4, "stored 4-bit centroids do not match the solved codebook");
+        check(v_b <= 1e-4, "stored 4-bit boundaries do not match the solved codebook");
     }
 
     // 2. The row layout, against the documented sizes.
-    std::printf("row bytes: d=128 -> %zu (f16 256), d=256 -> %zu (f16 512), "
-                "d=96 -> %zu, d=100 -> %zu\n",
-                zen::kv::row_bytes(128), zen::kv::row_bytes(256),
-                zen::kv::row_bytes(96), zen::kv::row_bytes(100));
-    check(zen::kv::row_bytes(256) == 100, "d=256 row is not 100 bytes");
-    check(zen::kv::row_bytes(128) == 52, "d=128 row is not 52 bytes");
-    // A width that is not a multiple of 8 must still round the payload up to
-    // whole 3-byte groups rather than drop the tail.
-    check(zen::kv::code_bytes(100) == 39, "d=100 payload is not 39 bytes");
+    std::printf("row bytes (key 3-bit / value 4-bit): d=128 -> %zu / %zu (f16 256), "
+                "d=256 -> %zu / %zu (f16 512), d=96 -> %zu / %zu, d=100 -> %zu / %zu\n",
+                zen::kv::row_bytes(128), zen::kv::row_bytes(128, 4),
+                zen::kv::row_bytes(256), zen::kv::row_bytes(256, 4),
+                zen::kv::row_bytes(96), zen::kv::row_bytes(96, 4),
+                zen::kv::row_bytes(100), zen::kv::row_bytes(100, 4));
+    // 8 blocks x (2-byte f16 scale + 12 code bytes) = 112 at d=256, and 4 x 14 =
+    // 56 at d=128: 4.6x against f16's 512/256.
+    check(zen::kv::row_bytes(256) == 112, "d=256 row is not 112 bytes");
+    check(zen::kv::row_bytes(128) == 56, "d=128 row is not 56 bytes");
+    check(zen::kv::block_count(128) == 4 && zen::kv::block_count(96) == 3,
+          "block count is not ceil(d/32)");
+    // A width that is not a multiple of 32 still rounds each block's payload up
+    // to whole bytes rather than dropping the tail: d=100 is 32+32+32+4, and the
+    // 4-value tail is 12 bits, i.e. 2 bytes.
+    check(zen::kv::code_bytes(100) == 38, "d=100 payload is not 38 bytes");
+    check(zen::kv::row_bytes(100) == 46, "d=100 row is not 46 bytes");
 
     // Different (layer, kv head) pairs must not share a basis, or the signs of
     // one head's keys would alias another's.
@@ -184,7 +204,9 @@ int main() {
 
         // Distortion and inner-product error over independent samples.
         double mse_sum = 0.0, dot_err_sum = 0.0, dot_err_max = 0.0;
-        std::vector<std::uint8_t> row(zen::kv::row_bytes(d));
+        // Sized for the wider of the two layouts below: the value rows are 4-bit
+        // and pack_row writes row_bytes(d, 4) bytes, not row_bytes(d).
+        std::vector<std::uint8_t> row(zen::kv::row_bytes(d, 4));
         std::vector<float> key, rebuilt(d + 8), qs;
         for (std::size_t sample = 0; sample < samples; ++sample) {
             key = unit_vector(d);
@@ -213,13 +235,35 @@ int main() {
             dot_err_sum += e;
             dot_err_max = std::fmax(dot_err_max, e);
         }
+        // The value width, on the same vectors: this is the number that decides
+        // whether a decode keeps the full-precision tokens, because attention
+        // output is a weighted average of these reconstructions.
+        double mse_v_sum = 0.0;
+        for (std::size_t sample = 0; sample < samples; ++sample) {
+            key = unit_vector(d);
+            zen::kv::pack_row(key.data(), d, s, row.data(), scratch.data(), 4);
+            zen::kv::unpack_row(row.data(), d, rebuilt.data(), 4);
+            zen::kv::unrotate(rebuilt.data(), back.data(), d, s, scratch.data());
+            double err = 0.0;
+            for (std::size_t i = 0; i < d; ++i) {
+                const double e = static_cast<double>(back[i]) - key[i];
+                err += e * e;
+            }
+            mse_v_sum += err;
+        }
         const double mse = mse_sum / samples;
-        std::printf("d=%-4zu mse=%.4f  dot_err mean=%.4f max=%.4f  bytes=%zu (f16 %zu, %.2fx)\n",
-                    d, mse, dot_err_sum / samples, dot_err_max, zen::kv::row_bytes(d),
-                    2 * d, double(2 * d) / double(zen::kv::row_bytes(d)));
+        const double mse_v = mse_v_sum / samples;
+        std::printf("d=%-4zu mse_3=%.4f mse_4=%.4f  dot_err mean=%.4f max=%.4f  "
+                    "bytes=%zu+%zu (f16 %zu, %.2fx)\n",
+                    d, mse, mse_v, dot_err_sum / samples, dot_err_max,
+                    zen::kv::row_bytes(d), zen::kv::row_bytes(d, 4), 2 * d,
+                    double(2 * d) / double(zen::kv::row_bytes(d) + zen::kv::row_bytes(d, 4)));
         // The documented distortion is 0.03 at 3 bits; 0.05 leaves room for the
         // Walsh-Hadamard basis standing in for the dense one.
         check(mse <= 0.05, "normalised reconstruction MSE exceeds the 3-bit bound");
+        // 4-bit distortion is 0.0095 by the paper's own table; 0.015 leaves the
+        // same headroom the 3-bit bound has.
+        check(mse_v <= 0.015, "normalised value MSE exceeds the 4-bit bound");
         // A codebook that silently coarsened would show up here as an error the
         // size of a unit vector. These are still biased (the MSE-optimal form is
         // not unbiased for inner products), which is why the bound is loose

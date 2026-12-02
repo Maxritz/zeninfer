@@ -21,6 +21,10 @@ set(ZEN_GGUF_FIXTURE_2 "" CACHE FILEPATH "Optional second real GGUF fixture for 
 # or pointing at a missing file, that test reports itself skipped instead of passing.
 set(ZEN_MOE_CACHE_MODEL "$ENV{ZEN_MOE_CACHE_MODEL}" CACHE FILEPATH
     "GGUF MoE model for the expert-cache parity CTest")
+# A real GGUF for the quantised-KV token parity test (turbo3 vs f32 rows). Empty or
+# missing, that test reports itself skipped instead of passing.
+set(ZEN_KV_QUANT_MODEL "$ENV{ZEN_KV_QUANT_MODEL}" CACHE FILEPATH
+    "GGUF model for the TurboQuant KV parity CTest")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -621,6 +625,18 @@ if(ZEN_BUILD_TESTS)
                      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/moe_expert_cache_parity.cmake)
     set_tests_properties(zen_moe_expert_cache_parity PROPERTIES
       LABELS "runtime;gguf;moe;parity" TIMEOUT 300 SKIP_RETURN_CODE 77)
+  endif()
+  # Quantised host KV: ZEN_KV_QUANT=turbo3 packs the f32 rows to 3-bit keys and
+  # 4-bit values, so its ids may only differ from the f32 baseline at a step where
+  # the quantised run saw a near-tie (documented in the script). Skips (77) unless
+  # ZEN_KV_QUANT_MODEL names a real GGUF.
+  if(TARGET zen_generate_ids AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.29)
+    add_test(NAME zen_kv_quant_parity
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:zen_generate_ids>
+                     "-DMODEL=${ZEN_KV_QUANT_MODEL}"
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/kv_quant_parity.cmake)
+    set_tests_properties(zen_kv_quant_parity PROPERTIES
+      LABELS "runtime;gguf;kv;quant;parity" TIMEOUT 900 SKIP_RETURN_CODE 77)
   endif()
   if(TARGET zen_reload_check)
     add_test(NAME zen_reload_same_model

@@ -108,6 +108,13 @@ struct GenerationOptions {
 struct Generation {
     std::vector<std::uint32_t> token_ids;
     std::vector<float> last_logits;
+    // For each emitted token: the logit gap between the argmax and the runner-up
+    // at that step. A near-tie (small gap) is the only place where a perturbation
+    // that is correct to 1e-2 in the logits -- KV quantisation, a different SIMD
+    // reduction order -- is allowed to change the token; a wide gap is not. The
+    // gates that accept a lossy KV path compare this vector instead of demanding
+    // bitwise-equal token ids.
+    std::vector<float> step_margins;
     double prefill_ms{}, decode_ms{};
     bool stopped_on_eos{}, stopped_on_stop{}, cache_hit{};
     std::uint32_t speculative_proposed{}, speculative_accepted{}, speculative_rejected{};

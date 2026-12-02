@@ -3,6 +3,7 @@
 #include "zen/resource_governor.h"
 #include "zen/kernels.h"
 #include "zen/quant.h"
+#include "zen/turbo_kv.h"
 #include "zen/execution_planner.h"
 #include "zen/attention.h"
 #include "zen/compute_pool.h"
@@ -1067,6 +1068,158 @@ void DenseTransformerRuntime::configure_expert_cache(){
                      slots,total,double(slots*total)/(1024.0*1024.0),total_experts,std::size_t(config_.layers),cfg.threaded?1:0);
     }
 }
+// ---------------------------------------------------------------------------
+// Quantised host KV (ZEN_KV_QUANT=turbo3).
+//
+// Scope: the plain GQA decode path only. The DeepSeek MLA, Qwen3.5 hybrid,
+// Gemma, BitNet, K2 and GPT-OSS variants keep f32 rows, because their attention
+// is not a plain (H, KH, D) score+weighted-sum and the three functions below
+// assume that shape.
+//
+// The f32 rows a prefill produced are packed here and then released. From then
+// on `kv_turbo_store` is the only writer of host KV and `kv_turbo_attention` the
+// only reader, so the two cannot disagree about the layout. Device attention is
+// deliberately left to fall back to the host: it reads the f32 rows, which no
+// longer exist, and `device_attention_available` already declines a 0-position
+// cache.
+// ---------------------------------------------------------------------------
+bool DenseTransformerRuntime::kv_turbo_configure(std::vector<std::vector<float>>& kc,
+                                                 std::vector<std::vector<float>>& vc,
+                                                 std::size_t written, std::size_t positions) const {
+    const char* env = std::getenv("ZEN_KV_QUANT");
+    if (!env || std::string(env) != "turbo3") return false;
+    const std::size_t D = config_.head_dim;
+    const std::size_t KH = config_.kv_heads;
+    const std::size_t H = config_.heads;
+    const bool plain = D && KH && H && H % KH == 0 && config_.head_dim_per_layer.empty() &&
+                       !config_.use_alibi && !config_.gemma_variant && !config_.bitnet_variant &&
+                       !config_.deepseek_variant && !config_.qwen35_variant && !config_.k2_variant &&
+                       !config_.gpt_oss_variant && !config_.spark2_5_variant &&
+                       !config_.has_attn_sinks && !config_.layernorm_variant;
+    if (!plain || positions == 0) { kv_turbo_ = false; return false; }
+    if (kc.size() != config_.layers || vc.size() != config_.layers) return false;
+    const std::size_t k_row = zen::kv::row_bytes(D, zen::kv::kTurboBits);
+    const std::size_t v_row = zen::kv::row_bytes(D, zen::kv::kTurboBitsValue);
+    if (!k_row || !v_row) { kv_turbo_ = false; return false; }
+    const std::size_t width = KH * D;
+    std::size_t have = 0;
+    for (std::size_t l = 0; l < kc.size(); ++l)
+        have = std::max(have, kc[l].size() / std::max<std::size_t>(1, width));
+    // `written` rows came out of prefill; the f32 cache was allocated for
+    // prompt+max_new, so only the written ones may be packed and the ring still
+    // has to cover the positions decode will append.
+    written = std::min(written, have);
+    if (!written) { kv_turbo_ = false; return false; }
+    positions = std::max(positions, written);
+
+    kv_turbo_k_row_ = k_row;
+    kv_turbo_v_row_ = v_row;
+    kv_turbo_positions_ = positions;
+    // Set before the packing loop below: that loop stores through kv_turbo_store,
+    // which refuses to write while the switch is off. Left false it packed nothing
+    // and the first decode step attended to a ring of zeros.
+    kv_turbo_ = true;
+    kv_turbo_scratch_.assign(2 * D, 0.0f);
+    kv_turbo_k_.assign(config_.layers, {});
+    kv_turbo_v_.assign(config_.layers, {});
+    static_assert(sizeof(float) == 4, "the row_bytes arithmetic assumes f32 KV rows");
+    for (std::uint32_t l = 0; l < config_.layers; ++l) {
+        kv_turbo_k_[l].assign(positions * KH * k_row, 0);
+        kv_turbo_v_[l].assign(positions * KH * v_row, 0);
+        const std::size_t rows = std::min(written, kc[l].size() / width);
+        for (std::size_t p = 0; p < rows; ++p)
+            kv_turbo_store(l, p, kc[l].data() + p * width, vc[l].data() + p * width);
+        // Released only after every row of this layer is packed, so a failure in
+        // pack_row (it cannot fail, but neither can it be assumed) never leaves a
+        // gap. shrink_to_fit is what actually returns the memory; a clear alone
+        // keeps the capacity and saves nothing.
+        kc[l].clear(); kc[l].shrink_to_fit();
+        vc[l].clear(); vc[l].shrink_to_fit();
+    }
+    const std::size_t f32_bytes = std::size_t(config_.layers) * have * KH * D * 2 * sizeof(float);
+    const std::size_t q_bytes = std::size_t(config_.layers) * positions * KH * (k_row + v_row);
+    std::fprintf(stderr,
+                 "[kv-quant] turbo3 row_k=%zu B row_v=%zu B (layer,pos)=%zu B prompt_rows=%zu"
+                 " positions=%zu host KV %zu MiB -> %zu MiB (%.2fx); f32 rows released\n",
+                 k_row, v_row, KH * (k_row + v_row), written, positions, f32_bytes >> 20,
+                 q_bytes >> 20, double(f32_bytes) / double(q_bytes));
+    return true;
+}
+
+void DenseTransformerRuntime::kv_turbo_store(std::uint32_t layer, std::size_t pos,
+                                             const float* k, const float* v) const {
+    if (!kv_turbo_ || layer >= kv_turbo_k_.size() || pos >= kv_turbo_positions_) return;
+    const std::size_t D = config_.head_dim;
+    const std::size_t KH = config_.kv_heads;
+    for (std::size_t kh = 0; kh < KH; ++kh) {
+        const std::uint32_t sd = zen::kv::seed(layer, static_cast<std::uint32_t>(kh));
+        zen::kv::pack_row(k + kh * D, D, sd,
+                          kv_turbo_k_[layer].data() + (pos * KH + kh) * kv_turbo_k_row_,
+                          kv_turbo_scratch_.data(), zen::kv::kTurboBits);
+        zen::kv::pack_row(v + kh * D, D, sd,
+                          kv_turbo_v_[layer].data() + (pos * KH + kh) * kv_turbo_v_row_,
+                          kv_turbo_scratch_.data(), zen::kv::kTurboBitsValue);
+    }
+}
+
+// Scores are <Hq, Hk> because H is orthogonal, so the query is rotated once per
+// (head, token) and the keys never have to be rotated back. Values accumulate in
+// the same basis and are unrotated once per head, which is why the weighted sums
+// of a whole head cost one transform instead of one per position.
+bool DenseTransformerRuntime::kv_turbo_attention(std::uint32_t layer, const float* q, float* att,
+                                                 std::uint32_t pos, std::uint32_t first) const {
+    if (!kv_turbo_ || layer >= kv_turbo_k_.size() || pos >= kv_turbo_positions_) return false;
+    if (first > pos) return false;
+    const std::size_t D = config_.head_dim;
+    const std::size_t KH = config_.kv_heads;
+    const std::size_t H = config_.heads;
+    const std::size_t k_row = kv_turbo_k_row_;
+    const std::size_t v_row = kv_turbo_v_row_;
+    const float scale = config_.attn_scale > 0 ? config_.attn_scale : 1.0f / std::sqrt(float(D));
+    // The codec is an MSE quantizer, so both of its outputs come back multiplied
+    // by the codebook's shrinkage factor (0.9654 for keys, 0.9905 for values).
+    // Left in, every score is 3.5% small -- a flatter softmax at every layer --
+    // and every value sum 1% small; it is a constant, not noise, so it is
+    // removed here rather than left to the model to absorb.
+    const float gain_k = zen::kv::score_gain(zen::kv::kTurboBits);
+    const float gain_v = zen::kv::score_gain(zen::kv::kTurboBitsValue);
+    const std::uint8_t* kb = kv_turbo_k_[layer].data();
+    const std::uint8_t* vb = kv_turbo_v_[layer].data();
+    std::vector<float> qrot(D), vrow(D), acc(D);
+    std::vector<float> scores(std::size_t(pos) + 1 - first);
+    // Single-threaded on purpose: the f32 path splits heads across workers and
+    // gives each one a scratch row, and a shared kv_turbo_scratch_ here would be
+    // a data race on exactly that scratch. The codec reads ~5x fewer bytes per
+    // row, so one thread per layer is not the bottleneck it is on the f32 path.
+    for (std::size_t h = 0; h < H; ++h) {
+        const std::size_t kh = h * KH / H;
+        const std::uint32_t sd = zen::kv::seed(layer, static_cast<std::uint32_t>(kh));
+        zen::kv::rotate(q + h * D, qrot.data(), D, sd, kv_turbo_scratch_.data());
+        float max_score = -std::numeric_limits<float>::infinity();
+        for (std::uint32_t t = first; t <= pos; ++t) {
+            const float dot = zen::kv::dot_row(qrot.data(),
+                                               kb + (std::size_t(t) * KH + kh) * k_row, D,
+                                               zen::kv::kTurboBits);
+            scores[t - first] = dot * scale * gain_k;
+            if (!std::isfinite(scores[t - first])) return false;
+            max_score = std::max(max_score, scores[t - first]);
+        }
+        double denom = 0.0;
+        for (auto& s : scores) { s = std::exp(s - max_score); denom += s; }
+        if (!(denom > 0.0)) return false;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        for (std::uint32_t t = first; t <= pos; ++t) {
+            const float a = float(scores[t - first] / denom);
+            zen::kv::unpack_row(vb + (std::size_t(t) * KH + kh) * v_row, D, vrow.data(),
+                                zen::kv::kTurboBitsValue);
+            for (std::size_t i = 0; i < D; ++i) acc[i] += a * vrow[i];
+        }
+        for (std::size_t i = 0; i < D; ++i) acc[i] *= gain_v;
+        zen::kv::unrotate(acc.data(), att + h * D, D, sd, kv_turbo_scratch_.data());
+    }
+    return finite_values(att, H * D);
+}
+
 DenseTransformerRuntime::~DenseTransformerRuntime() {
     // Gated internally on ZEN_EXPERT_CACHE_STATS, so an unconfigured or untraced
     // run prints nothing.
@@ -4778,7 +4931,11 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
                 rope(k.data(),KH,D,config_.rope_dim,pos,config_.rope_base,config_.rope_scaling_type,config_.rope_scaling_factor,config_.rope_original_context,config_.rope_low_freq_factor,config_.rope_high_freq_factor,config_.rope_yarn_beta_fast,config_.rope_yarn_beta_slow,config_.rope_pairs_adjacent);
                 }
             }
-            if(!gemma_done){std::copy(k.begin(),k.end(),kc[l].begin()+std::size_t(pos)*KW);
+            // With the quantised KV the f32 rows were released at the end of prefill,
+            // so the packed ring is the only host copy and it is the only place this
+            // position may be written.
+            if(!gemma_done&&kv_turbo_)kv_turbo_store(l,std::size_t(pos),k.data(),v.data());
+            else if(!gemma_done){std::copy(k.begin(),k.end(),kc[l].begin()+std::size_t(pos)*KW);
             std::copy(v.begin(),v.end(),vc[l].begin()+std::size_t(pos)*KW);}
         }
         // Set when the FFN half of this layer ran as one GPU submission, which also
@@ -4788,7 +4945,11 @@ bool DenseTransformerRuntime::forward(std::uint32_t token,std::uint32_t pos,
             zen::diag::Scope scope("transformer.attention.softmax",zen::diag::Phase::compute);
             // The device block already filled `att`; only the host fallback recomputes
             // it. Everything after this guard (BitNet subln, attn_output, FFN) still runs.
-            if(!attn_device_ok&&!gemma_done){
+            if(kv_turbo_&&!gemma_done){
+                const std::uint32_t first_pos=config_.sliding_window&&pos+1>config_.sliding_window?pos+1-config_.sliding_window:0;
+                if(!kv_turbo_attention(l,q.data(),att.data(),pos,first_pos)){std::fprintf(stderr,"[dbg] forward retfalse kv_turbo_attention\n");return false;}
+            }
+            if(!attn_device_ok&&!gemma_done&&!kv_turbo_){
             std::fill(att.begin(),att.end(),0.0f);
             const std::uint32_t group=H/KH;
             const float inv_scale=config_.attn_scale>0?config_.attn_scale:1.0f/std::sqrt(float(D));
@@ -5341,10 +5502,17 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
          else if(!prefill_chunked(prompt,kc_local,vc_local,logits,nullptr,nem?&nem_conv:nullptr,nem?&nem_state:nullptr))return fail("Batched prefill forward pass failed");}
         if(kv_bytes<=policy.cache_budget_bytes){auto saved=std::make_shared<PrefixCache>();saved->tokens=prompt; sha256_tokens(prompt,saved->sha256); saved->key=kc_local;saved->value=vc_local;saved->logits=logits;if(q35){saved->conv=convc;saved->ssm=ssmc;}if(nem){saved->conv=nem_conv;saved->ssm=nem_state;}std::lock_guard<std::mutex> lock(prefix_cache_mutex_);prefix_cache_=std::move(saved);}
     }else zen::diag::breadcrumb(403,static_cast<std::int64_t>(prompt.size()),1);
+    // ZEN_KV_QUANT=turbo3: pack what the prefill wrote and release the f32 rows. Runs
+    // after the prefix cache saved its own f32 copy (that copy is what a repeat of the
+    // prompt restores) and before the first decode step reads KV.
+    if(!kv_turbo_)kv_turbo_configure(kc_local,vc_local,prompt.size(),std::size_t(prompt.size())+max_new);
     auto t1=clock::now();result.cache_hit=cache_hit;
     result.prefill_ms=std::chrono::duration<double,std::milli>(t1-t0).count();
     result.decode_ms=0.0;result.stopped_on_eos=false;result.stopped_on_stop=false;result.speculative_proposed=0;result.speculative_accepted=0;result.speculative_rejected=0;
     result.token_ids.clear();
+    result.step_margins.clear();
+    // Only when a gate asked for it: this is a second full-vocabulary scan per token.
+    const bool want_margins=std::getenv("ZEN_KV_MARGINS")!=nullptr;
     // ZI-P8: last_logits owns the current logit row from here on — the loop below
     // samples from it and swaps it against the decode buffer after every forward,
     // so the fresh logits never have to be copied into the result (was a ~513KB
@@ -5376,6 +5544,12 @@ bool DenseTransformerRuntime::generate(const std::vector<std::uint32_t>& prompt,
             std::visit([&](auto& rng){ next=sample_logits(result.last_logits,options,rng); }, rng_variant);
         }
         result.token_ids.push_back(next);
+        if(want_margins){
+            float b1=-std::numeric_limits<float>::infinity(),b2=b1;
+            for(const float v:result.last_logits){if(!std::isfinite(v))continue;
+                if(v>b1){b2=b1;b1=v;}else if(v>b2)b2=v;}
+            result.step_margins.push_back(b1==b2?0.0f:b1-b2);
+        }
         // ZI-P8 selected-token validation: with ZEN_VALIDATE_LOGITS unset the decode
         // forward no longer finite-scans the whole vocab row, so this is the check
         // that still stops a non-finite logit from being returned. Greedy and the

@@ -171,6 +171,34 @@ public:
     std::unique_ptr<zen::expert::Cache> expert_cache_;
     std::unique_ptr<zen::expert::Predictor> expert_predictor_;
     std::size_t expert_slot_bytes_{};
+    // Quantised host KV (ZEN_KV_QUANT=turbo3). During decode the plain attention
+    // path stores each (layer, position, kv head) row as a 3-bit TurboQuant row
+    // instead of D floats, and reads it back through the same basis. The f32
+    // arrays the prefill filled are packed once and then released, so a long
+    // prompt costs ~1/5 the host memory. Empty unless the switch is set and the
+    // model uses the plain GQA geometry; every other geometry keeps f32 rows.
+    // mutable because generate() is const and is where the switch is applied.
+    mutable bool kv_turbo_{false};
+    // Keys are 3-bit rows, values 4-bit rows, so the two rings have different
+    // strides and every read has to pick the right one.
+    mutable std::size_t kv_turbo_k_row_{};
+    mutable std::size_t kv_turbo_v_row_{};
+    mutable std::size_t kv_turbo_positions_{};
+    mutable std::vector<std::vector<std::uint8_t>> kv_turbo_k_;
+    mutable std::vector<std::vector<std::uint8_t>> kv_turbo_v_;
+    mutable std::vector<float> kv_turbo_scratch_;
+    // Packs the prompt rows out of the f32 cache, allocates the ring and releases
+    // the f32 rows. Returns false (leaving f32 rows in place) when the model's
+    // geometry is not the plain one this codec is wired for.
+    bool kv_turbo_configure(std::vector<std::vector<float>>& kc,
+                            std::vector<std::vector<float>>& vc,
+                            std::size_t written, std::size_t positions) const;
+    void kv_turbo_store(std::uint32_t layer, std::size_t pos, const float* k,
+                        const float* v) const;
+    // Attention for one layer over the packed ring (decode shape). Returns false
+    // when the ring is not configured or a score/denominator is not finite.
+    bool kv_turbo_attention(std::uint32_t layer, const float* q, float* att,
+                            std::uint32_t pos, std::uint32_t first) const;
     
     // Member functions
     const Tensor* tensor(const std::string& n) const noexcept;
